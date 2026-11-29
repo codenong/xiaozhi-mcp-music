@@ -64,11 +64,16 @@ class SourceManager:
         per_source = max(1, (limit + len(names) - 1) // len(names))
         results: List[Song] = []
         for name in names:
+            t0 = time.monotonic()
             try:
                 songs = await self.sources[name].search(query, limit=per_source)
                 results.extend(songs)
+                logger.info(
+                    "[search] 音源 %s 搜索「%s」返回 %d 条（请求 %d 条，%.0fms）",
+                    name, query, len(songs), per_source, (time.monotonic() - t0) * 1000,
+                )
             except Exception as exc:
-                logger.warning("音源 %s 搜索失败: %s", name, exc)
+                logger.warning("[search] 音源 %s 搜索「%s」失败（%.0fms）: %s", name, query, (time.monotonic() - t0) * 1000, exc)
         return results[:limit]
 
     async def resolve(self, song: Song) -> PlayResult:

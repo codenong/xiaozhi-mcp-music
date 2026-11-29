@@ -111,6 +111,21 @@ def _log_candidates(tool: str, query: str, candidates: List[Song], tries: int) -
     logger.info("\n".join(lines))
 
 
+def _log_filter_drops(stage: str, before: List[Song], after: List[Song], max_show: int = 12) -> None:
+    """打印过滤/排序前后的数量，以及被丢掉的歌曲，便于排查候选为什么变少。"""
+    kept = {(s.source, s.song_id) for s in after}
+    dropped = [s for s in before if (s.source, s.song_id) not in kept]
+    by_source: Dict[str, int] = {}
+    for s in before:
+        by_source[s.source] = by_source.get(s.source, 0) + 1
+    lines = [f"[{stage}] 搜索原始 {len(before)} 首 {by_source} → 过滤排序后保留 {len(after)} 首，丢弃 {len(dropped)} 首"]
+    for s in dropped[:max_show]:
+        lines.append(f"  ✘ {_fmt_song(s)}")
+    if len(dropped) > max_show:
+        lines.append(f"  ... 另有 {len(dropped) - max_show} 首未列出")
+    logger.info("\n".join(lines))
+
+
 def _log_selected(tool: str, rank: int, total: int, song: Song, url: str) -> None:
     logger.info("[%s] ✔ 选中 #%d/%d：%s\n  url=%s", tool, rank, total, _fmt_song(song), truncate_text(url, 120))
 
@@ -133,7 +148,10 @@ def _tool_result(
 async def _cached_search(query: str, limit: int, source: Optional[str]) -> List[Song]:
     cached = await asyncio.to_thread(cache_store.get_search, query, source, limit)
     if cached is not None:
-        logger.debug("命中搜索缓存: %s (%d 首)", query, len(cached))
+        by_source: Dict[str, int] = {}
+        for s in cached:
+            by_source[s.source] = by_source.get(s.source, 0) + 1
+        logger.info("[search] 命中搜索缓存「%s」共 %d 首，音源分布 %s", query, len(cached), by_source)
         return cached
     await cache_store.wait_rate_limit("search")
     songs = await manager.search(query, limit=limit, source=source)
@@ -371,6 +389,7 @@ async def _resolve_candidates(
         target_version=target_version,
     )
     strict_artist = bool(target_artist and not allow_cover and not target_version)
+    _log_filter_drops("resolve", songs, ranked)
     return ranked, target_artist, strict_artist
 
 
@@ -408,6 +427,12 @@ async def _play_song(args: dict) -> dict:
     if strict_artist and target_artist:
         matched_artist = [s for s in candidates if song_matches_artist(s, target_artist)]
         other_candidates = [s for s in candidates if not song_matches_artist(s, target_artist)]
+        if other_candidates:
+            logger.info(
+                "[play_song] 严格匹配歌手「%s」：保留 %d 首，歌手不匹配被排除 %d 首：%s",
+                target_artist, len(matched_artist), len(other_candidates),
+                "；".join(f"{s.title}-{s.artist}({s.source})" for s in other_candidates[:8]),
+            )
         if matched_artist:
             candidates = matched_artist
         else:
