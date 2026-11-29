@@ -60,6 +60,7 @@ SOFT_PENALTY_TAGS: tuple[str, ...] = (
     "乐器",
     "轻音乐",
     "八音盒",
+    "ai生成",
     "串烧",
     "合集",
     "女声版",
@@ -152,6 +153,13 @@ def song_matches_artist(song: Song, target_artist: str) -> bool:
     return bool(t_parts and any(_artist_part_equals(p, tp) for p in parts for tp in t_parts))
 
 
+def _marker_text(song: Song) -> str:
+    """音源提供的可靠版本标记（如咪咕 tags 白名单），并入版本判断。"""
+    extra = getattr(song, "extra", None) or {}
+    tags = extra.get("version_tags") if isinstance(extra, dict) else None
+    return " ".join(t for t in tags if isinstance(t, str)).lower() if tags else ""
+
+
 def filter_and_rank_songs(
     songs: list[Song],
     query: str,
@@ -193,7 +201,7 @@ def filter_and_rank_songs(
         title_l = (song.title or "").lower()
         artist_l = (song.artist or "").lower()
         album_l = (song.album or "").lower()
-        meta_text = f"{title_l} {album_l} {artist_l}"
+        meta_text = f"{title_l} {album_l} {artist_l} {_marker_text(song)}"
 
         if any(tag in meta_text and tag not in requested_hard for tag in HARD_REJECT_TAGS):
             continue
@@ -295,7 +303,7 @@ INSTRUMENTAL_TAGS: tuple[str, ...] = (
 
 def classify_tier(song: Song, target_artist: str) -> str:
     """把候选歌曲分档：original（目标歌手本人，含其 Live）/ instrumental（曲子）/ cover（其他人翻唱）。"""
-    meta = f"{song.title or ''} {song.album or ''} {song.artist or ''}".lower()
+    meta = f"{song.title or ''} {song.album or ''} {song.artist or ''} {_marker_text(song)}".lower()
     if any(tag in meta for tag in INSTRUMENTAL_TAGS):
         return "instrumental"
     if song_matches_artist(song, target_artist):

@@ -25,6 +25,28 @@ from .base import MusicSource, SourceError
 logger = logging.getLogger("music_mcp.sources.migu")
 
 
+# 咪咕 tags 里只有这些是可靠的"版本标记"，映射为排序可识别的关键词。
+# 注意不能把整串 tags 交给排序：原版常带 "KTV金曲""抖音""快手"等，会触发过滤规则误伤。
+VERSION_TAG_MARKERS: Dict[str, str] = {
+    "DJ版": "dj版",
+    "Live版": "live版",
+    "翻唱": "翻唱",
+    "纯音乐": "纯音乐",
+    "原声吉他": "吉他版",
+    "伴奏": "伴奏",
+    "AI生成歌曲": "ai生成",
+    "AI二创歌曲": "ai生成",
+}
+
+
+def _version_tags(item: Dict[str, Any]) -> List[str]:
+    tags = item.get("tags") or []
+    if not isinstance(tags, list):
+        return []
+    found = {VERSION_TAG_MARKERS[t] for t in tags if isinstance(t, str) and t in VERSION_TAG_MARKERS}
+    return sorted(found)
+
+
 class MiguSource(MusicSource):
     name = "migu"
     display_name = "咪咕音乐"
@@ -98,7 +120,7 @@ class MiguSource(MusicSource):
                     artist=singer,
                     album=album,
                     cover_url=cover,
-                    extra={"content_id": content_id, "copyright_id": cid},
+                    extra={"content_id": content_id, "copyright_id": cid, "version_tags": _version_tags(item)},
                 )
             )
         return songs

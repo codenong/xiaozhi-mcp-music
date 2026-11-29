@@ -121,3 +121,37 @@ def test_allow_cover_plays_in_tier_order(patched):
     patched["playable"] = {"cover1", "cover3"}
     res = asyncio.run(app._play_song({"query": "晴天", "artist": "周杰伦", "allow_cover": True}))
     assert res["structuredContent"]["song"]["song_id"] in {"cover1", "cover3"}
+
+
+# ---------- 咪咕 tags 白名单标记 ----------
+
+def _mg(title, artist, sid, tags):
+    s = S(title, artist, sid, "migu", "-", 0)
+    s.extra = {"version_tags": tags}
+    return s
+
+
+def test_tag_pure_music_goes_to_instrumental_tier():
+    song = _mg("晴天", "叫啥好呢", "pure", ["纯音乐"])  # 标题看不出，靠标签
+    assert classify_tier(song, "周杰伦") == "instrumental"
+
+
+def test_original_with_noisy_tags_not_rejected():
+    # 周杰伦原版带 KTV金曲/抖音 等标签，但这些不在白名单，version_tags 为空，不应被剔除
+    song = _mg("晴天", "周杰伦", "orig", [])
+    ranked = filter_and_rank_songs([song], "晴天", target_artist="周杰伦", include_soft=True)
+    assert [s.song_id for s in ranked] == ["orig"]
+
+
+def test_ai_generated_cover_ranked_after_normal_cover():
+    normal = _mg("晴天", "山河", "normal", [])
+    ai = _mg("晴天", "姜姜大王", "ai", ["ai生成"])
+    ranked = filter_and_rank_songs([ai, normal], "晴天", target_artist="周杰伦", include_soft=True)
+    assert [s.song_id for s in ranked] == ["normal", "ai"]
+
+
+def test_plain_mode_drops_covers_tagged_by_source_when_original_exists():
+    orig = _mg("北京北京", "汪峰", "orig", [])
+    cover = _mg("北京北京", "韦荆轲", "cover", ["翻唱"])
+    ranked = filter_and_rank_songs([cover, orig], "北京北京")
+    assert [s.song_id for s in ranked] == ["orig"]

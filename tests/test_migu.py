@@ -115,4 +115,34 @@ def test_search_uses_content_id_as_song_id():
     src._client = _C()
     songs = asyncio.run(src.search("晴天", limit=5))
     assert songs[0].song_id == "C9"
-    assert songs[0].extra == {"content_id": "C9", "copyright_id": "R9"}
+    assert songs[0].extra == {"content_id": "C9", "copyright_id": "R9", "version_tags": []}
+
+
+def test_search_keeps_only_whitelisted_version_tags():
+    class _J:
+        def raise_for_status(self): ...
+        def json(self):
+            return {"songResultData": {"result": [
+                # 周杰伦原版：标签里有 KTV金曲/抖音，不能被当成版本标记
+                {"copyrightId": "R1", "contentId": "C1", "name": "晴天", "singers": [{"name": "周杰伦"}],
+                 "tags": ["KTV金曲", "抖音", "快手", "录音室版", "原唱"]},
+                {"copyrightId": "R2", "contentId": "C2", "name": "晴天", "singers": [{"name": "叫啥好呢"}],
+                 "tags": ["纯音乐", "原创", "国风"]},
+                {"copyrightId": "R3", "contentId": "C3", "name": "晴天", "singers": [{"name": "姜姜大王"}],
+                 "tags": ["乡村", "AI生成歌曲"]},
+                {"copyrightId": "R4", "contentId": "C4", "name": "晴天(DJ版)", "singers": [{"name": "DJ小鑫"}],
+                 "tags": ["翻唱", "DJ版"]},
+            ]}}
+
+    class _C:
+        async def get(self, *a, **k):
+            return _J()
+
+    src = MiguSource()
+    src._client = _C()
+    songs = asyncio.run(src.search("晴天", limit=5))
+    tags = {s.song_id: s.extra["version_tags"] for s in songs}
+    assert tags["C1"] == []
+    assert tags["C2"] == ["纯音乐"]
+    assert tags["C3"] == ["ai生成"]
+    assert tags["C4"] == ["dj版", "翻唱"]
