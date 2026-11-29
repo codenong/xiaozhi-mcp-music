@@ -107,3 +107,21 @@ def test_version_bonus_allows_artist_keyword():
     ]
     ranked = filter_and_rank_songs(songs, "周杰伦 钢琴")
     assert [s.song_id for s in ranked][0] == "artist_hit"
+
+
+def test_artist_and_title_in_query_not_filtered_out():
+    # 回归：查询里带歌手名/版本词时，相关性过滤不应把所有结果都删掉
+    songs = [
+        _make_song("晴天", artist="周杰伦", song_id="a"),
+        _make_song("布拉格广场", artist="周杰伦", song_id="b"),
+    ]
+    for q in ("周杰伦 晴天", "周杰伦晴天", "晴天 周杰伦"):
+        assert [s.song_id for s in filter_and_rank_songs(songs, q)][:1] == ["a"], q
+
+
+def test_irrelevant_title_by_same_artist_still_filtered():
+    songs = [
+        _make_song("人间", artist="王菲", song_id="c"),
+        _make_song("如愿", artist="王菲", song_id="d"),
+    ]
+    assert [s.song_id for s in filter_and_rank_songs(songs, "王菲 如愿")] == ["d"]

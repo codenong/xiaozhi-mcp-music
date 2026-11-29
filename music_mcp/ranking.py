@@ -194,9 +194,17 @@ def filter_and_rank_songs(
             continue
 
         # 过滤歌名完全不相关的干扰项（例如搜 "王菲 如愿" 时混入的 "人间 - 王菲"）
+        # 查询里的版本词（live/二胡等）和歌手名不参与"歌名相关性"判断；
+        # 其余关键词必须出现在标题或歌手里（兼容 "周杰伦晴天" 这种无空格写法）
         if core_query_lower and core_query_lower not in title_l:
-            q_toks = [t for t in re.split(r"[\s\-—/]+", core_query_lower) if t and t != (target_artist or "").strip().lower()]
-            if q_toks and not all(tok in title_l for tok in q_toks):
+            relevance_text = core_query_lower
+            for tag in sorted(requested_all, key=len, reverse=True):
+                relevance_text = relevance_text.replace(tag, " ")
+            if target_artist:
+                relevance_text = relevance_text.replace(target_artist.strip().lower(), " ")
+            q_toks = [t for t in re.split(r"[\s\-—/]+", relevance_text) if t]
+            haystacks = (title_l, artist_l, f"{artist_l}{title_l}", f"{title_l}{artist_l}")
+            if q_toks and not all(any(tok in h for h in haystacks) for tok in q_toks):
                 continue
 
         score = SOURCE_WEIGHTS.get(song.source, 0.0)
