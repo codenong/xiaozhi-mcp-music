@@ -621,7 +621,7 @@ def build_server() -> MCPServer:
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "纯歌名（如：凡人歌），或歌名关键词"},
-                "artist": {"type": "string", "description": "可选：歌手或演奏者。用户明确指定时必填；未指定时仅在100%确定原唱时填写，否则留空由后台自动识别原唱"},
+                "artist": {"type": "string", "description": "歌手或演奏者。用户明确指定时按用户说的填；用户只说了歌名时，请凭你的记忆填写这首歌的原唱歌手（MCP 据此锁定原唱，避免返回翻唱版）；确实想不起来才留空，由后台尝试自动识别"},
                 "version": {"type": "string", "description": "可选：用户明确指定的版本或乐器，如 钢琴演奏、DJ、Live；用户未提及则留空"},
                 "allow_cover": {"type": "boolean", "description": "可选：是否允许在原唱无免费源时播放翻唱/其他版本，默认 false；仅在用户明确同意听翻唱时传 true"},
                 "song_id": {"type": "string", "description": "search_song 返回的歌曲 ID（可选）"},
