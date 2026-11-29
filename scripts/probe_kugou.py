@@ -74,7 +74,7 @@ async def main() -> None:
     src = KugouSource()
     try:
         raw_items = await raw_search(src, query, n)
-        songs = await src.search(query, limit=n)
+        songs = await src.search(query, limit=n, include_restricted=True)  # 探测时不过滤，才能验证规则
     except Exception as exc:
         print(f"搜索失败: {exc}")
         return
@@ -89,17 +89,22 @@ async def main() -> None:
         print()
 
     ok = full = 0
+    stats: Dict[Any, List[int]] = {}  # Privilege -> [成功数, 失败数]
     for i, s in enumerate(songs, 1):
         meta = interesting_fields(raw_by_hash.get(s.song_id, {}))
+        priv = raw_by_hash.get(s.song_id, {}).get("Privilege")
+        stat = stats.setdefault(priv, [0, 0])
         dur = f"{s.duration // 60}:{s.duration % 60:02d}" if s.duration else "--:--"
         head = f"{i:>2}. {s.title} - {s.artist} | 时长={dur}"
         try:
             play = await src.get_play_url(s)
         except SourceError as exc:
+            stat[1] += 1
             print(f"{head}\n      ✘ {exc} | {meta}")
             await asyncio.sleep(0.5)
             continue
         ok += 1
+        stat[0] += 1
         try:
             info = await head_info(play.url)
         except Exception as exc:
@@ -116,6 +121,9 @@ async def main() -> None:
         )
         await asyncio.sleep(0.5)
     print(f"\n有取链地址 {ok}/{len(songs)} 首，其中估算为完整歌曲 {full} 首")
+    print("Privilege 与取链结果对照（验证「Privilege=10 取不到」规则）：")
+    for priv, (good, bad) in sorted(stats.items(), key=lambda kv: str(kv[0])):
+        print(f"  Privilege={priv}: ✔ {good} 首 / ✘ {bad} 首")
 
 
 if __name__ == "__main__":

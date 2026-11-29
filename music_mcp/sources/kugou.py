@@ -1,6 +1,8 @@
 """酷狗音乐音源（实验性）。
 
-搜索接口正常；播放接口对部分版权歌曲返回空地址，作为兜底音源。
+搜索接口正常，结果带时长和权限字段；播放接口对付费/无版权歌曲返回空地址。
+实测（scripts/probe_kugou.py）：搜索结果里 Privilege=10 的歌曲全部取不到地址，
+Privilege=0 或 8 的都能取到完整 128k 音频，因此搜索阶段直接过滤 Privilege=10，避免浪费尝试名额。
 """
 
 from __future__ import annotations
@@ -17,6 +19,10 @@ from music_mcp.utils import clean_text
 from .base import MusicSource, SourceError
 
 logger = logging.getLogger("music_mcp.sources.kugou")
+
+
+# 搜索结果 Privilege 字段中，取不到免费地址的取值（实测样本：10 → 付费/无版权）
+RESTRICTED_PRIVILEGES = {10}
 
 
 class KugouSource(MusicSource):
@@ -37,7 +43,7 @@ class KugouSource(MusicSource):
             },
         )
 
-    async def search(self, query: str, limit: int = 10) -> List[Song]:
+    async def search(self, query: str, limit: int = 10, include_restricted: bool = False) -> List[Song]:
         params = {
             "keyword": query,
             "page": "1",
@@ -59,6 +65,7 @@ class KugouSource(MusicSource):
 
         items = (((data or {}).get("data") or {}).get("lists")) or []
         songs: List[Song] = []
+        restricted = 0
         for item in items:
             fhash = str(item.get("FileHash", "") or "")
             title = str(item.get("SongName", "") or "").strip()
@@ -69,6 +76,13 @@ class KugouSource(MusicSource):
                 duration = int(item.get("Duration", 0) or 0)
             except (TypeError, ValueError):
                 duration = 0
+            try:
+                privilege = int(item.get("Privilege", 0) or 0)
+            except (TypeError, ValueError):
+                privilege = 0
+            if privilege in RESTRICTED_PRIVILEGES and not include_restricted:
+                restricted += 1
+                continue
             songs.append(
                 Song(
                     source=self.name,
@@ -79,8 +93,11 @@ class KugouSource(MusicSource):
                     album=clean_text(item.get("AlbumName", "") or ""),
                     duration=duration,
                     cover_url=clean_text(item.get("ImgUrl", "") or ""),
+                    extra={"privilege": privilege},
                 )
             )
+        if restricted:
+            logger.info("[kugou] 搜索「%s」过滤掉 %d 首付费/无版权歌曲（Privilege=%s）", query, restricted, sorted(RESTRICTED_PRIVILEGES))
         return songs
 
     async def get_play_url(self, song: Song) -> PlayResult:
