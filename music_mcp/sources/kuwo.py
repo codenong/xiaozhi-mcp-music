@@ -81,10 +81,12 @@ class KuwoSource(MusicSource):
         songs: List[Song] = []
         for item in items:
             rid = str(item.get("MUSICRID", "") or item.get("musicrid", ""))
+            # SONGNAME 是完整标题（如「北京北京 (伴奏)」「北京北京 (Live)」），
+            # NAME 会把括号里的版本后缀去掉，不能优先使用，否则伴奏/Live/DJ 版会被当成原版
             title = str(
-                item.get("NAME", "")
+                item.get("SONGNAME", "")
+                or item.get("NAME", "")
                 or item.get("SONGTITLE", "")
-                or item.get("SONGNAME", "")
                 or ""
             ).strip()
             title = clean_text(title)
