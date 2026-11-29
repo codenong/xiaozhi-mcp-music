@@ -158,8 +158,13 @@ def filter_and_rank_songs(
     allow_fallback: bool = True,
     target_artist: str = "",
     target_version: str = "",
+    include_soft: bool = False,
 ) -> list[Song]:
-    """根据查询意图过滤低质量/非原版结果并跨音源重排。"""
+    """根据查询意图过滤低质量/非原版结果并跨音源重排。
+
+    include_soft=True 时，Live/翻唱/器乐等"软降权"版本不再被丢弃，而是排在后面一并返回，
+    由调用方用 classify_tier 分档使用。
+    """
     if not songs:
         return []
 
@@ -268,9 +273,31 @@ def filter_and_rank_songs(
         else:
             scored.append((score, song))
 
+    if include_soft:
+        merged = scored + fallback_pool
+        merged.sort(key=lambda item: item[0], reverse=True)
+        return [song for _, song in merged]
+
     scored.sort(key=lambda item: item[0], reverse=True)
     if scored or not allow_fallback:
         return [song for _, song in scored]
 
     fallback_pool.sort(key=lambda item: item[0], reverse=True)
     return [song for _, song in fallback_pool]
+
+
+# 器乐/曲子标签：命中即归为"曲子"档（无论演奏者是谁）
+INSTRUMENTAL_TAGS: tuple[str, ...] = (
+    "纯音乐", "器乐", "乐器", "轻音乐", "演奏", "instrumental", "八音盒",
+    "钢琴", "吉他", "二胡", "古筝", "琵琶", "笛子", "箫", "小提琴", "萨克斯", "尤克里里",
+)
+
+
+def classify_tier(song: Song, target_artist: str) -> str:
+    """把候选歌曲分档：original（目标歌手本人，含其 Live）/ instrumental（曲子）/ cover（其他人翻唱）。"""
+    meta = f"{song.title or ''} {song.album or ''} {song.artist or ''}".lower()
+    if any(tag in meta for tag in INSTRUMENTAL_TAGS):
+        return "instrumental"
+    if song_matches_artist(song, target_artist):
+        return "original"
+    return "cover"

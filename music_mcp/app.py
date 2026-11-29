@@ -8,7 +8,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from music_mcp.cache import cache_store
 from music_mcp.config import settings
@@ -16,7 +16,7 @@ from music_mcp.local_player import player
 from music_mcp.mcp_server import MCPServer, MCPError
 from music_mcp.models import PlayResult, Song
 from music_mcp.original_artist import lookup_original_artist
-from music_mcp.ranking import filter_and_rank_songs, song_matches_artist
+from music_mcp.ranking import classify_tier, filter_and_rank_songs
 from music_mcp.resource_proxy import proxy
 from music_mcp.sources import manager
 from music_mcp.utils import compact_json, truncate_text
@@ -326,6 +326,16 @@ def _merge_unique_songs(*groups: List[Song]) -> List[Song]:
     return merged
 
 
+_INSTRUMENTAL_WORDS = ("器乐", "曲子", "纯音乐", "演奏", "乐器", "instrumental")
+
+
+class _Resolved(NamedTuple):
+    candidates: List[Song]       # 当前模式下按顺序尝试的候选
+    target_artist: str
+    mode: str                    # plain / original / instrumental / all
+    tiers: Dict[str, List[Song]]  # original / instrumental / cover（仅锁定歌手时有值）
+
+
 async def _resolve_candidates(
     query: str,
     song_id: str,
@@ -333,11 +343,15 @@ async def _resolve_candidates(
     artist: str = "",
     version: str = "",
     allow_cover: bool = False,
-) -> Tuple[List[Song], str, bool]:
-    """根据参数构造候选歌曲列表；返回 (candidates, target_artist, strict_artist)。"""
+) -> _Resolved:
+    """构造候选歌曲列表。
+
+    锁定歌手时按三档处理：原唱（含其 Live）→ 曲子（器乐）→ 翻唱。
+    默认只尝试原唱档；version 为"器乐/曲子"时只尝试曲子档；allow_cover=true 时三档依次尝试。
+    """
     if song_id and source:
         src = manager.get(source)
-        return (
+        return _Resolved(
             [
                 Song(
                     source=source,
@@ -348,15 +362,15 @@ async def _resolve_candidates(
                 )
             ],
             artist,
-            False,
+            "plain",
+            {},
         )
 
     target_artist = artist.strip()
     target_version = version.strip()
 
-    # 仅在用户未指定歌手和版本时，静默识别原唱歌手
+    # 仅在用户未指定歌手和版本时，静默识别原唱歌手（LLM 没填 artist 时的兜底）
     if not target_artist and not target_version and not allow_cover and query:
-        # 若 query 中明显只有纯歌名（无空格且不含版本词），静默查询原唱
         if " " not in query.strip():
             found_artist = await lookup_original_artist(query)
             if found_artist:
@@ -379,7 +393,36 @@ async def _resolve_candidates(
     if song_id:
         matched = [s for s in songs if s.song_id == song_id]
         if matched:
-            return matched, target_artist, False
+            return _Resolved(matched, target_artist, "plain", {})
+
+    version_l = target_version.lower()
+    instrumental_req = bool(version_l) and any(w in version_l for w in _INSTRUMENTAL_WORDS)
+
+    if target_artist and (instrumental_req or not target_version):
+        ranked_all = filter_and_rank_songs(
+            songs,
+            query,
+            allow_fallback=True,
+            target_artist=target_artist,
+            target_version=target_version if instrumental_req else "",
+            include_soft=True,
+        )
+        tiers: Dict[str, List[Song]] = {"original": [], "instrumental": [], "cover": []}
+        for s in ranked_all:
+            tiers[classify_tier(s, target_artist)].append(s)
+        if allow_cover:
+            mode, ordered = "all", tiers["original"] + tiers["instrumental"] + tiers["cover"]
+        elif instrumental_req:
+            mode, ordered = "instrumental", tiers["instrumental"]
+        else:
+            mode, ordered = "original", tiers["original"]
+        _log_filter_drops("resolve", songs, ranked_all)
+        logger.info(
+            "[resolve] 歌手「%s」分档：原唱 %d / 曲子 %d / 翻唱 %d；当前模式=%s，将尝试 %d 首",
+            target_artist, len(tiers["original"]), len(tiers["instrumental"]), len(tiers["cover"]),
+            mode, len(ordered),
+        )
+        return _Resolved(ordered, target_artist, mode, tiers)
 
     ranked = filter_and_rank_songs(
         songs,
@@ -388,9 +431,72 @@ async def _resolve_candidates(
         target_artist=target_artist,
         target_version=target_version,
     )
-    strict_artist = bool(target_artist and not allow_cover and not target_version)
     _log_filter_drops("resolve", songs, ranked)
-    return ranked, target_artist, strict_artist
+    return _Resolved(ranked, target_artist, "plain", {})
+
+
+def _fmt_cover(s: Song) -> str:
+    return f"《{s.title}》-{s.artist or '未知'}（{s.source_name}，source={s.source}，song_id={s.song_id}）"
+
+
+def _fmt_alt(s: Song) -> str:
+    return f"《{s.title}》-{s.artist or '未知'}（{s.source_name}）"
+
+
+def _alt_payload(songs: List[Song], n: int = 5) -> List[dict]:
+    return [
+        {"title": s.title, "artist": s.artist, "source": s.source, "song_id": s.song_id}
+        for s in songs[:n]
+    ]
+
+
+def _tier_fallback_result(
+    query: str, target_artist: str, tiers: Dict[str, List[Song]], mode: str, last_error: str
+) -> dict:
+    """原唱（或曲子）不可播时：先提示有曲子，再提示有哪些翻唱，让用户选择。"""
+    instr = tiers.get("instrumental", [])
+    covers = tiers.get("cover", [])
+    if mode == "instrumental":
+        head = f"《{query}》的曲子/器乐版本也暂无免费可播版本"
+    else:
+        head = f"《{query}》的原唱（{target_artist}）暂无免费可播版本"
+    if last_error and last_error != "未知错误":
+        head += f"（{last_error}）"
+    head += "。"
+
+    structured: Dict[str, Any] = {
+        "playing": False,
+        "original_artist": target_artist,
+        "reason": last_error,
+        "instrumental_versions": _alt_payload(instr),
+        "cover_versions": _alt_payload(covers),
+    }
+    if mode == "original" and instr:
+        msg = (
+            head
+            + f"但有曲子（器乐）版本：{'、'.join(_fmt_alt(s) for s in instr[:3])}。"
+            + "请询问用户是否改听曲子版，用户同意后再次调用 play_song 并传 version=\"器乐\"（artist 保持不变）。"
+        )
+        if covers:
+            msg += (
+                "如果用户不想听曲子，再告诉用户还有这些翻唱版本让用户选择："
+                + "；".join(_fmt_cover(s) for s in covers[:5])
+                + "。用户选定后，用对应的 song_id 和 source 调用 play_song。"
+            )
+        structured["need_instrumental_confirm"] = True
+        structured["need_cover_confirm"] = bool(covers)
+    elif covers:
+        msg = (
+            head
+            + "目前有这些翻唱版本："
+            + "；".join(_fmt_cover(s) for s in covers[:5])
+            + "。请把它们念给用户听并让用户选一个，选定后用对应的 song_id 和 source 调用 play_song；"
+            + "用户说随便放一个时，传 allow_cover=true。"
+        )
+        structured["need_cover_confirm"] = True
+    else:
+        msg = head + "也没有找到可用的曲子或翻唱版本，请如实告诉用户，并建议换一首歌。"
+    return _tool_result([msg], structured)
 
 
 async def _play_song(args: dict) -> dict:
@@ -410,39 +516,23 @@ async def _play_song(args: dict) -> dict:
         )
 
     try:
-        candidates, target_artist, strict_artist = await _resolve_candidates(
+        resolved = await _resolve_candidates(
             query, song_id, source, artist=artist, version=version, allow_cover=allow_cover
         )
     except Exception as exc:
         logger.exception("搜索歌曲失败")
         return _tool_result([f"搜索失败: {exc}"], {"playing": False}, is_error=True)
+    candidates, target_artist, mode, tiers = (
+        resolved.candidates, resolved.target_artist, resolved.mode, resolved.tiers,
+    )
 
     if not candidates:
+        if mode in ("original", "instrumental"):
+            return _tier_fallback_result(query or song_id, target_artist, tiers, mode, "")
         return _tool_result(
             [f"没有找到「{query or song_id}」对应的歌曲，请换一个说法或歌名。"],
             {"playing": False},
         )
-
-    other_candidates: List[Song] = []
-    if strict_artist and target_artist:
-        matched_artist = [s for s in candidates if song_matches_artist(s, target_artist)]
-        other_candidates = [s for s in candidates if not song_matches_artist(s, target_artist)]
-        if other_candidates:
-            logger.info(
-                "[play_song] 严格匹配歌手「%s」：保留 %d 首，歌手不匹配被排除 %d 首：%s",
-                target_artist, len(matched_artist), len(other_candidates),
-                "；".join(f"{s.title}-{s.artist}({s.source})" for s in other_candidates[:8]),
-            )
-        if matched_artist:
-            candidates = matched_artist
-        else:
-            alt_desc = "、".join(
-                f"{s.title}({s.artist or '未知'})" for s in other_candidates[:3]
-            )
-            msg = f"已确认《{query}》原唱/目标歌手为 {target_artist}，但未找到该歌手的可播版本。"
-            if alt_desc:
-                msg += f"当前搜到其他版本：{alt_desc}。请询问用户是否改播翻唱或其他版本（同意后再传 allow_cover=true）。"
-            return _tool_result([msg], {"playing": False, "original_artist": target_artist, "need_cover_confirm": True})
 
     verify = True  # 本地/设备端播放前同样验证链接可用性
     last_error = "未知错误"
@@ -526,19 +616,9 @@ async def _play_song(args: dict) -> dict:
             last_error = str(exc)
             logger.warning("解析 %s 播放地址失败: %s", song.title, exc)
 
-    if strict_artist and target_artist:
-        alt_desc = "、".join(
-            f"{s.title}({s.artist or '未知'})" for s in other_candidates[:3]
-        )
-        msg = f"《{query or song_id}》的原唱/目标歌手（{target_artist}）在各音源均暂无免费可播直链（{last_error}）。"
-        if alt_desc:
-            msg += f"目前有其他翻唱/演奏版本（{alt_desc}），请询问用户是否改播翻唱版（用户同意后传入 allow_cover=true 再调用 play_song）。"
-        else:
-            msg += "请告知用户原唱暂无免费音源，可换一首歌或询问是否尝试翻唱版本。"
-        return _tool_result(
-            [msg],
-            {"playing": False, "original_artist": target_artist, "need_cover_confirm": True, "reason": last_error},
-        )
+    if mode in ("original", "instrumental"):
+        return _tier_fallback_result(query or song_id, target_artist, tiers, mode, last_error)
+
 
     return _tool_result(
         [
@@ -557,7 +637,7 @@ async def _get_play_url(args: dict) -> dict:
     source = source_raw if source_raw in manager.names else None
     if not query and not song_id:
         return _tool_result(["需要 query 或 song_id"], {"play_url": None}, is_error=True)
-    candidates, _, _ = await _resolve_candidates(query, song_id, source)
+    candidates = (await _resolve_candidates(query, song_id, source)).candidates
     if not candidates:
         return _tool_result(["未找到歌曲"], {"play_url": None})
     tries = candidates[: settings.max_resolve_tries]
@@ -647,8 +727,8 @@ def build_server() -> MCPServer:
             "properties": {
                 "query": {"type": "string", "description": "纯歌名（如：凡人歌），或歌名关键词"},
                 "artist": {"type": "string", "description": "歌手或演奏者。用户明确指定时按用户说的填；用户只说了歌名时，请凭你的记忆填写这首歌的原唱歌手（MCP 据此锁定原唱，避免返回翻唱版）；确实想不起来才留空，由后台尝试自动识别"},
-                "version": {"type": "string", "description": "可选：用户明确指定的版本或乐器，如 钢琴演奏、DJ、Live；用户未提及则留空"},
-                "allow_cover": {"type": "boolean", "description": "可选：是否允许在原唱无免费源时播放翻唱/其他版本，默认 false；仅在用户明确同意听翻唱时传 true"},
+                "version": {"type": "string", "description": "可选：用户明确指定的版本或乐器，如 钢琴演奏、DJ、Live；用户同意改听曲子/纯音乐版时填 器乐；用户未提及则留空"},
+                "allow_cover": {"type": "boolean", "description": "可选：是否允许在原唱和曲子版都无免费源时直接播放翻唱版，默认 false；仅在用户说“随便放一个翻唱”时传 true"},
                 "song_id": {"type": "string", "description": "search_song 返回的歌曲 ID（可选）"},
                 "source": {
                     "type": "string",
