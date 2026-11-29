@@ -62,18 +62,25 @@ class SourceManager:
             return []
         names = [source] if source and source in self.sources else self.names
         per_source = max(1, (limit + len(names) - 1) // len(names))
-        results: List[Song] = []
+        per_source_results: List[List[Song]] = []
         for name in names:
             t0 = time.monotonic()
             try:
                 songs = await self.sources[name].search(query, limit=per_source)
-                results.extend(songs)
+                # 有的音源（如咪咕）不理会请求条数，固定多返回；这里按 per_source 截断，避免挤掉后面的音源
+                per_source_results.append(songs[:per_source])
                 logger.info(
                     "[search] 音源 %s 搜索「%s」返回 %d 条（请求 %d 条，%.0fms）",
                     name, query, len(songs), per_source, (time.monotonic() - t0) * 1000,
                 )
             except Exception as exc:
                 logger.warning("[search] 音源 %s 搜索「%s」失败（%.0fms）: %s", name, query, (time.monotonic() - t0) * 1000, exc)
+        # 各音源轮流取，保证每个音源都有机会进入候选（而不是靠前的音源占满名额）
+        results: List[Song] = []
+        for i in range(per_source):
+            for songs in per_source_results:
+                if i < len(songs):
+                    results.append(songs[i])
         return results[:limit]
 
     async def resolve(self, song: Song) -> PlayResult:
