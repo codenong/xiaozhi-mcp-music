@@ -1,13 +1,18 @@
 """咪咕音乐音源（实验性）。
 
-搜索走咪咕 App 公开接口（pd.musicapp.migu.cn），可正常返回结果；
-完整播放地址需要 App 签名，通常只能拿到试听片段，因此标记为实验性。
+搜索走咪咕 App 公开接口（pd.musicapp.migu.cn）。
+取链走 App 端老接口 listenSong.do：免费曲目会 302 重定向到真实音频地址（Location），
+会员/受限曲目返回 200 + JSON 错误信息（如"暂不提供试听地址"），无法匿名取得，会被如实报错。
+不实现登录、解密或绕过权益判定。
 """
 
 from __future__ import annotations
 
+import json
 import logging
+import time
 from typing import Any, Dict, List
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -25,9 +30,14 @@ class MiguSource(MusicSource):
     display_name = "咪咕音乐"
 
     SEARCH_URL = "https://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/search_all.do"
-    PLAY_URL = "https://pd.musicapp.migu.cn/MIGUM2.0/v1.0/content/sub/listen.do"
+    LISTEN_SONG_URL = "https://app.pd.nf.migu.cn/MIGUM2.0/v1.0/content/sub/listenSong.do"
+    # 音质档位：PQ=标准(128k) → HQ=高品；音箱/小设备优先标准音质，失败再升档
+    TONE_ORDER = ("PQ", "HQ")
+    # 已确认取不到免费地址的曲目，短期内不再重复请求
+    UNAVAILABLE_TTL = 6 * 3600
 
     def __init__(self) -> None:
+        self._unavailable: Dict[str, float] = {}
         self._client = httpx.AsyncClient(
             timeout=settings.source_timeout,
             follow_redirects=True,
@@ -60,9 +70,10 @@ class MiguSource(MusicSource):
         songs: List[Song] = []
         for item in items:
             cid = str(item.get("copyrightId", "") or "")
+            content_id = clean_text(item.get("contentId", "") or "")
             title = str(item.get("name", "") or "").strip()
             title = clean_text(title)
-            if not cid or not title:
+            if not (content_id or cid) or not title:
                 continue
             singer = item.get("singers") or []
             if isinstance(singer, list):
@@ -81,38 +92,80 @@ class MiguSource(MusicSource):
                 Song(
                     source=self.name,
                     source_name=self.display_name,
-                    song_id=cid,
+                    # listenSong.do 取链只需 contentId；缺失时退回 copyrightId
+                    song_id=content_id or cid,
                     title=title,
                     artist=singer,
                     album=album,
                     cover_url=cover,
-                    extra={"content_id": clean_text(item.get("contentId", "") or "")},
+                    extra={"content_id": content_id, "copyright_id": cid},
                 )
             )
         return songs
 
     async def get_play_url(self, song: Song) -> PlayResult:
-        content_id = song.extra.get("content_id", "")
+        content_id = str(song.extra.get("content_id", "") or song.song_id or "")
+        copyright_id = str(song.extra.get("copyright_id", "") or "0")
+        if not content_id:
+            raise SourceError("咪咕缺少 contentId，无法取链")
+
+        key = content_id
+        expires = self._unavailable.get(key)
+        if expires and expires > time.monotonic():
+            raise SourceError("咪咕该歌曲暂无免费地址（会员/受限，已缓存判断）")
+
+        last_info = ""
+        for tone in self.TONE_ORDER:
+            url, info = await self._listen_song(content_id, copyright_id, tone)
+            if url:
+                return PlayResult(url=url, mime_type="audio/mpeg", note=f"咪咕 listenSong {tone}")
+            last_info = info or last_info
+
+        self._unavailable[key] = time.monotonic() + self.UNAVAILABLE_TTL
+        raise SourceError(f"咪咕该歌曲暂无免费地址（会员/受限）：{last_info or '无返回'}")
+
+    async def _listen_song(self, content_id: str, copyright_id: str, tone: str):
+        """请求 listenSong.do，返回 (音频地址, 失败说明)。免费曲目 302 的 Location 即真实地址。"""
         params = {
-            "copyrightId": song.song_id,
-            "contentId": content_id,
-            "resourceType": "2",
-            "rateType": "PQ",
-            "channel": "1000007",
-            "netType": "01",
+            "toneFlag": tone,
+            "netType": "00",
+            "userId": "15548614588710179085069",
             "ua": "Android_migu",
             "version": "5.1",
-            "toneFlag": "PQ",
+            "copyrightId": copyright_id,
+            "contentId": content_id,
+            "resourceType": "2",
+            "channel": "0",
         }
         try:
-            resp = await self._client.get(self.PLAY_URL, params=params)
-            resp.raise_for_status()
-            data = resp.json()
+            async with self._client.stream(
+                "GET",
+                self.LISTEN_SONG_URL,
+                params=params,
+                headers={"Referer": "http://music.migu.cn/"},
+                follow_redirects=False,
+            ) as resp:
+                status = resp.status_code
+                if status in (301, 302, 303, 307, 308):
+                    location = resp.headers.get("location") or resp.headers.get("Location") or ""
+                    if not location:
+                        return "", f"{tone}: 重定向无 Location"
+                    location = urljoin(self.LISTEN_SONG_URL, location)
+                    # 不可用时可能重定向到错误页而不是音频
+                    if urlparse(location).path.rstrip("/").endswith("/404"):
+                        return "", f"{tone}: 重定向到 404"
+                    return location, ""
+                ctype = (resp.headers.get("content-type") or "").lower()
+                if status == 200 and ctype.startswith("audio/"):
+                    return str(resp.url), ""  # 直接返回音频流，用请求地址本身播放
+                body = (await resp.aread())[:300].decode("utf-8", "ignore")
         except Exception as exc:
             raise SourceError(f"咪咕解析播放地址失败: {exc}") from exc
 
-        # 完整播放需要签名；data.playUrl 偶尔可直接使用
-        url = str((data or {}).get("playUrl", "") or "").strip()
-        if url:
-            return PlayResult(url=url, mime_type="audio/mpeg", note="咪咕音乐")
-        raise SourceError("咪咕完整播放需要会员/签名（实验性音源）")
+        info = body
+        try:
+            data = json.loads(body)
+            info = str(data.get("info") or data.get("msg") or data.get("code") or body)
+        except Exception:
+            pass
+        return "", f"{tone}: HTTP {status} {info}".strip()
