@@ -125,3 +125,16 @@ def test_irrelevant_title_by_same_artist_still_filtered():
         _make_song("如愿", artist="王菲", song_id="d"),
     ]
     assert [s.song_id for s in filter_and_rank_songs(songs, "王菲 如愿")] == ["d"]
+
+
+def test_very_short_clips_are_dropped():
+    songs = [
+        _make_song("青花瓷", artist="宋雅琳", duration=22, source="kugou", song_id="clip"),
+        _make_song("青花瓷", artist="周杰伦", duration=239, source="kuwo", song_id="full"),
+    ]
+    assert [s.song_id for s in filter_and_rank_songs(songs, "青花瓷")] == ["full"]
+
+
+def test_unknown_duration_is_not_treated_as_clip():
+    songs = [_make_song("青花瓷", artist="周杰伦", duration=0, source="migu", song_id="migu")]
+    assert [s.song_id for s in filter_and_rank_songs(songs, "青花瓷")] == ["migu"]

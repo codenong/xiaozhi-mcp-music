@@ -5,6 +5,9 @@ from typing import Iterable
 
 from music_mcp.models import Song
 
+# 时长（秒）短于此值的多为铃声/前奏/试听片段，直接丢弃（时长未知=0 不受影响）
+MIN_SONG_SECONDS = 30
+
 HARD_REJECT_TAGS: tuple[str, ...] = (
     "伴奏",
     "纯伴奏",
@@ -202,6 +205,9 @@ def filter_and_rank_songs(
         artist_l = (song.artist or "").lower()
         album_l = (song.album or "").lower()
         meta_text = f"{title_l} {album_l} {artist_l} {_marker_text(song)}"
+
+        if song.duration and 0 < song.duration < MIN_SONG_SECONDS:
+            continue
 
         if any(tag in meta_text and tag not in requested_hard for tag in HARD_REJECT_TAGS):
             continue

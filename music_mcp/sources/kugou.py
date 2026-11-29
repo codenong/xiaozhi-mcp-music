@@ -1,8 +1,8 @@
 """酷狗音乐音源（实验性）。
 
 搜索接口正常，结果带时长和权限字段；播放接口对付费/无版权歌曲返回空地址。
-实测（scripts/probe_kugou.py）：搜索结果里 Privilege=10 的歌曲全部取不到地址，
-Privilege=0 或 8 的都能取到完整 128k 音频，因此搜索阶段直接过滤 Privilege=10，避免浪费尝试名额。
+实测（scripts/probe_kugou.py，3 个关键词共 30 首）：搜索结果里 Privilege=10 的 13 首全部取不到地址，
+Privilege=0 或 8 的 17 首都能取到 128k 音频，因此搜索阶段直接过滤 Privilege=10，避免浪费尝试名额。
 """
 
 from __future__ import annotations

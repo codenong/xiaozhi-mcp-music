@@ -7,7 +7,7 @@
 输出里每首歌会给出：
   - 取链结果（✔ 有地址 / ✘ 无地址及原因）
   - 实际文件大小、Content-Type，以及按「大小 ÷ 搜索结果时长」估算的码率
-    （完整 128k 歌曲约 100~140kbps；明显偏低多半是试听片段）
+    （完整 128k 歌曲约 100~140kbps；明显偏低多半是试听片段；标称时长不足 30 秒的是短片段）
   - 搜索结果里与权限/付费相关的字段（Privilege / PayType 等），用于判断能否提前识别付费曲
 """
 
@@ -112,9 +112,13 @@ async def main() -> None:
             await asyncio.sleep(0.5)
             continue
         kbps = estimate_kbps(info["total"], s.duration)
-        verdict = "完整歌曲" if kbps and kbps >= 90 else ("疑似试听片段" if kbps else "无法判断")
-        if kbps and kbps >= 90:
+        if s.duration and s.duration < 30:
+            verdict = f"时长仅 {s.duration} 秒，是短片段（不是完整歌曲）"
+        elif kbps and kbps >= 90:
+            verdict = "完整歌曲"
             full += 1
+        else:
+            verdict = "疑似试听片段" if kbps else "无法判断"
         print(
             f"{head}\n      ✔ HTTP {info['status']} {info['ctype']} {info['total']} bytes"
             f" ≈{kbps}kbps → {verdict} | {meta}\n      {play.url[:110]}"
