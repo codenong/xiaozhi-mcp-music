@@ -8,6 +8,21 @@ from music_mcp.models import Song
 # 时长（秒）短于此值的多为铃声/前奏/试听片段，直接丢弃（时长未知=0 不受影响）
 MIN_SONG_SECONDS = 30
 
+# 底线拦截词：即使在合集查询或兜底模式下也不应播放的非歌曲内容
+MINIMAL_REJECT_TAGS: tuple[str, ...] = (
+    "伴奏",
+    "纯伴奏",
+    "和声伴奏",
+    "消音",
+    "卡拉ok",
+    "ktv",
+    "铃声",
+    "试听",
+    "直播",
+    "播客",
+    "电台",
+)
+
 HARD_REJECT_TAGS: tuple[str, ...] = (
     "伴奏",
     "纯伴奏",
@@ -109,6 +124,38 @@ SOURCE_WEIGHTS: dict[str, float] = {
     "kugou": 5.0,
 }
 
+# 合集 / 金曲 / 歌单类泛查询关键词：命中时切到宽松模式，避免把“十大金曲”过滤成 0 条
+COLLECTION_QUERY_KEYWORDS: tuple[str, ...] = (
+    "十大",
+    "金曲",
+    "经典",
+    "热门",
+    "热歌",
+    "精选",
+    "歌单",
+    "合集",
+    "串烧",
+    "怀旧",
+    "排行",
+    "排行榜",
+    "代表作",
+    "top",
+)
+
+COLLECTION_EXEMPT_TAGS: set[str] = {
+    "串烧",
+    "合集",
+    "live",
+    "现场",
+    "演唱会",
+    "dj",
+    "remix",
+}
+
+
+def _is_collection_query(query_lower: str) -> bool:
+    return any(kw in query_lower for kw in COLLECTION_QUERY_KEYWORDS)
+
 
 def _extract_core_title(title: str) -> str:
     cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", title)
@@ -187,18 +234,26 @@ def filter_and_rank_songs(
     target_version_l = (target_version or "").strip().lower()
 
     tokens = [t for t in re.split(r"[\s\-—/]+", q_lower) if t]
+    collection_mode = _is_collection_query(q_lower)
     requested_hard = _requested_tags(q_lower, HARD_REJECT_TAGS)
     requested_soft = _expand_groups(_requested_tags(q_lower, SOFT_PENALTY_TAGS))
+    if collection_mode:
+        requested_hard |= COLLECTION_EXEMPT_TAGS
+        requested_soft |= COLLECTION_EXEMPT_TAGS
 
     requested_all = requested_hard | requested_soft
     # 去掉版本词后剩下的才是"关键词"（歌名/歌手），如「沧海一声笑 二胡」→ 沧海一声笑
     keyword_text = q_lower
     for tag in sorted(requested_all, key=len, reverse=True):
         keyword_text = keyword_text.replace(tag, " ")
+    if collection_mode:
+        for kw in sorted(COLLECTION_QUERY_KEYWORDS, key=len, reverse=True):
+            keyword_text = keyword_text.replace(kw, " ")
     keyword_tokens = [t for t in re.split(r"[\s\-—/]+", keyword_text) if t]
 
     scored: list[tuple[float, Song]] = []
     fallback_pool: list[tuple[float, Song]] = []
+    minimal_pool: list[tuple[float, Song]] = []
 
     for song in songs:
         title_l = (song.title or "").lower()
@@ -209,16 +264,22 @@ def filter_and_rank_songs(
         if song.duration and 0 < song.duration < MIN_SONG_SECONDS:
             continue
 
+        if not any(tag in meta_text and tag not in requested_hard for tag in MINIMAL_REJECT_TAGS):
+            minimal_pool.append((SOURCE_WEIGHTS.get(song.source, 0.0), song))
+
         if any(tag in meta_text and tag not in requested_hard for tag in HARD_REJECT_TAGS):
             continue
 
         # 过滤歌名完全不相关的干扰项（例如搜 "王菲 如愿" 时混入的 "人间 - 王菲"）
-        # 查询里的版本词（live/二胡等）和歌手名不参与"歌名相关性"判断；
+        # 查询里的版本词（live/二胡等）、合集泛词（十大/金曲等）和歌手名不参与"歌名相关性"判断；
         # 其余关键词必须出现在标题或歌手里（兼容 "周杰伦晴天" 这种无空格写法）
         if core_query_lower and core_query_lower not in title_l:
             relevance_text = core_query_lower
             for tag in sorted(requested_all, key=len, reverse=True):
                 relevance_text = relevance_text.replace(tag, " ")
+            if collection_mode:
+                for kw in sorted(COLLECTION_QUERY_KEYWORDS, key=len, reverse=True):
+                    relevance_text = relevance_text.replace(kw, " ")
             if target_artist:
                 relevance_text = relevance_text.replace(target_artist.strip().lower(), " ")
             q_toks = [t for t in re.split(r"[\s\-—/]+", relevance_text) if t]
@@ -238,7 +299,7 @@ def filter_and_rank_songs(
                 score += 15.0
 
         # 标题包含括号修饰但用户未要求特殊版本时轻微扣分
-        if title_l != core_title and not (requested_hard or requested_soft or target_version_l):
+        if title_l != core_title and not (requested_hard or requested_soft or target_version_l or collection_mode):
             score -= 6.0
 
         # 明确目标歌手强锁定（用户指定或 MCP 静默查到的原唱）
@@ -262,9 +323,11 @@ def filter_and_rank_songs(
         if (song.album or "").strip():
             score += 5.0
 
-        # 时长合理性校验：优先 3~6 分钟完整曲目，1.5~2.5 分钟多为抖音/剪辑残缺版
+        # 时长合理性校验：优先 3~6 分钟完整曲目；合集模式不惩罚 >600s 的长串烧/合集
         if song.duration is not None and song.duration > 0:
-            if 180 <= song.duration <= 360:
+            if collection_mode and song.duration > 420:
+                score += 10.0
+            elif 180 <= song.duration <= 360:
                 score += 18.0
             elif (150 <= song.duration < 180) or (360 < song.duration <= 420):
                 score += 10.0
@@ -297,7 +360,15 @@ def filter_and_rank_songs(
         return [song for _, song in scored]
 
     fallback_pool.sort(key=lambda item: item[0], reverse=True)
-    return [song for _, song in fallback_pool]
+    if fallback_pool:
+        return [song for _, song in fallback_pool]
+
+    # 终极保底：平台返回了有效结果但全被严格规则洗掉时，返回未命中底线拦截词的候选
+    if minimal_pool:
+        minimal_pool.sort(key=lambda item: item[0], reverse=True)
+        return [song for _, song in minimal_pool]
+
+    return []
 
 
 # 器乐/曲子标签：命中即归为"曲子"档（无论演奏者是谁）
