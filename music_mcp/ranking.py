@@ -53,7 +53,24 @@ HARD_REJECT_TAGS: tuple[str, ...] = (
     "播客",
     "电台",
     "翻唱主播",
+    "3d",
+    "环绕",
+    "立体声",
+    "升调",
+    "降调",
 )
+
+# 电台/栏目/晚会类专辑特征：命中时降入 fallback_pool，避免压过正式录音室/官方Live
+PROGRAM_ALBUM_TAGS: tuple[str, ...] = (
+    "时刻",
+    "节目",
+    "晚会",
+    "盛典",
+    "颁奖",
+    "访谈",
+    "有声",
+)
+_RADIO_DATE_RE = re.compile(r"(?:19|20)\d{6}")
 
 SOFT_PENALTY_TAGS: tuple[str, ...] = (
     "live",
@@ -157,8 +174,12 @@ def _is_collection_query(query_lower: str) -> bool:
     return any(kw in query_lower for kw in COLLECTION_QUERY_KEYWORDS)
 
 
+def _strip_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text or "")
+
+
 def _extract_core_title(title: str) -> str:
-    cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", title)
+    cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", _strip_html(title))
     return re.sub(r"\s+", " ", cleaned).strip().lower()
 
 
@@ -167,7 +188,7 @@ def _requested_tags(query_lower: str, tags: Iterable[str]) -> set[str]:
 
 
 def _artist_parts(artist: str) -> list[str]:
-    cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", artist or "")
+    cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", _strip_html(artist))
     return [p.strip().lower() for p in re.split(r"[/、,&]+", cleaned) if p.strip()]
 
 
@@ -191,7 +212,7 @@ def song_is_exact_artist(song: Song, target_artist: str) -> bool:
 def song_matches_artist(song: Song, target_artist: str) -> bool:
     """判断歌曲歌手是否命中目标歌手（过滤含直播/弹唱等杂质歌手名）。"""
     t = (target_artist or "").strip().lower()
-    a = (song.artist or "").strip().lower()
+    a = _strip_html(song.artist or "").strip().lower()
     if not t or not a:
         return False
     if any(bad in a for bad in ("直播", "弹唱", "翻唱", "cover", "dj", "播客", "电台")):
@@ -256,9 +277,9 @@ def filter_and_rank_songs(
     minimal_pool: list[tuple[float, Song]] = []
 
     for song in songs:
-        title_l = (song.title or "").lower()
-        artist_l = (song.artist or "").lower()
-        album_l = (song.album or "").lower()
+        title_l = _strip_html(song.title or "").lower()
+        artist_l = _strip_html(song.artist or "").lower()
+        album_l = _strip_html(song.album or "").lower()
         meta_text = f"{title_l} {album_l} {artist_l} {_marker_text(song)}"
 
         if song.duration and 0 < song.duration < MIN_SONG_SECONDS:
@@ -335,6 +356,8 @@ def filter_and_rank_songs(
                 score -= 12.0
             elif song.duration < 90 or song.duration > 600:
                 score -= 35.0
+        else:
+            score -= 12.0
 
         # 用户明确要求某种版本（Live/伴奏等）时，命中该版本的歌曲优先；
         # 但标题和歌手都不含任何查询关键词的歌曲（如只是专辑名带"二胡"）不吃这个加分
@@ -344,7 +367,13 @@ def filter_and_rank_songs(
             else:
                 score += 40.0
 
-        hit_soft = any(tag in meta_text and tag not in requested_soft for tag in SOFT_PENALTY_TAGS)
+        is_program_album = bool(
+            _RADIO_DATE_RE.search(album_l)
+            or any(tag in album_l and tag not in q_lower for tag in PROGRAM_ALBUM_TAGS)
+        )
+        hit_soft = is_program_album or any(
+            tag in meta_text and tag not in requested_soft for tag in SOFT_PENALTY_TAGS
+        )
         if hit_soft:
             fallback_pool.append((score - 50.0, song))
         else:
@@ -380,7 +409,9 @@ INSTRUMENTAL_TAGS: tuple[str, ...] = (
 
 def classify_tier(song: Song, target_artist: str) -> str:
     """把候选歌曲分档：original（目标歌手本人，含其 Live）/ instrumental（曲子）/ cover（其他人翻唱）。"""
-    meta = f"{song.title or ''} {song.album or ''} {song.artist or ''} {_marker_text(song)}".lower()
+    meta = _strip_html(
+        f"{song.title or ''} {song.album or ''} {song.artist or ''} {_marker_text(song)}"
+    ).lower()
     if any(tag in meta for tag in INSTRUMENTAL_TAGS):
         return "instrumental"
     if song_matches_artist(song, target_artist):
