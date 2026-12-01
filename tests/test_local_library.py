@@ -1,0 +1,84 @@
+import asyncio
+from unittest.mock import AsyncMock, patch
+
+from music_mcp import app as mcp_app
+from music_mcp.local_library import _parse_version_tags
+from music_mcp.models import PlayResult, Song
+
+
+def test_parse_version_tags():
+    assert _parse_version_tags("original, live") == ["original", "live"]
+    assert _parse_version_tags(["original"]) == ["original"]
+    assert _parse_version_tags(None) == []
+
+
+def test_local_library_hits_short_circuit_remote_search():
+    local_song = Song(
+        source="local_lib",
+        source_name="本地曲库",
+        song_id="42",
+        title="晴天",
+        artist="周杰伦",
+        album="叶惠美",
+        duration=269,
+        extra={"play_url": "http://127.0.0.1:8090/audio/42.mp3", "version_tags": ["original"]},
+    )
+
+    async def _run():
+        with (
+            patch.object(mcp_app.local_library, "search_songs", AsyncMock(return_value=[local_song])),
+            patch.object(mcp_app.settings, "local_library_url", "http://127.0.0.1:8090"),
+            patch.object(mcp_app, "_cached_search", AsyncMock()) as mock_remote,
+            patch.object(mcp_app, "_verify_url", AsyncMock(return_value=True)),
+        ):
+            res = await mcp_app._play_song({"query": "晴天", "artist": "周杰伦"})
+            mock_remote.assert_not_called()
+            assert res["structuredContent"]["play_url"] == "http://127.0.0.1:8090/audio/42.mp3"
+            assert res["structuredContent"]["source"] == "本地曲库"
+
+    asyncio.run(_run())
+
+
+def test_remote_success_triggers_async_ingest():
+    remote_song = Song(
+        source="netease",
+        source_name="网易云音乐",
+        song_id="186016",
+        title="晴天",
+        artist="周杰伦",
+        album="叶惠美",
+        duration=269,
+    )
+
+    async def _run():
+        with (
+            patch.object(mcp_app.settings, "local_library_url", "http://127.0.0.1:8090"),
+            patch.object(mcp_app.local_library, "search_songs", AsyncMock(return_value=[])),
+            patch.object(mcp_app.local_library, "ingest_song", AsyncMock(return_value=True)) as mock_ingest,
+            patch.object(mcp_app, "_cached_search", AsyncMock(return_value=[remote_song])),
+            patch.object(
+                mcp_app,
+                "_cached_resolve",
+                AsyncMock(return_value=(PlayResult(url="https://example.com/186016.mp3", mime_type="audio/mpeg"), False)),
+            ),
+            patch.object(mcp_app, "_verify_url", AsyncMock(return_value=True)),
+        ):
+            res = await mcp_app._play_song({"query": "晴天", "artist": "周杰伦"})
+            await asyncio.sleep(0)
+            assert res["structuredContent"]["play_url"] == "https://example.com/186016.mp3"
+            mock_ingest.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_delete_cached_song_tool():
+    async def _run():
+        with (
+            patch.object(mcp_app.settings, "local_library_url", "http://127.0.0.1:8090"),
+            patch.object(mcp_app.local_library, "delete_song", AsyncMock(return_value=True)) as mock_del,
+        ):
+            res = await mcp_app._delete_cached_song({"song_id": "42", "title": "晴天"})
+            assert res["structuredContent"]["deleted"] is True
+            mock_del.assert_awaited_once_with("42")
+
+    asyncio.run(_run())

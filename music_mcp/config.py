@@ -54,6 +54,9 @@ class Settings:
     auto_play_local: bool = _bool("AUTO_PLAY_LOCAL", False)
     # 自定义聚合音乐 API（如自建的 lx-music-api-server），留空则禁用
     custom_api_base: Optional[str] = os.getenv("CUSTOM_API_BASE") or None
+    # Go 本地持久化曲库地址（例如 http://127.0.0.1:8090），留空则禁用
+    local_library_url: Optional[str] = os.getenv("LOCAL_LIBRARY_URL", "").strip().rstrip("/") or None
+    local_library_timeout: int = _int("LOCAL_LIBRARY_TIMEOUT", 4)
     cache_dir: Path = Path(os.getenv("CACHE_DIR", str(PROJECT_ROOT / "cache")))
     # SQLite 双层缓存与限流配置：搜索默认缓存 2 天，播放直链默认缓存 15 分钟
     search_cache_ttl: int = _int("SEARCH_CACHE_TTL", 2 * 24 * 3600)

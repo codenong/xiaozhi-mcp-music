@@ -135,6 +135,7 @@ def _expand_groups(requested: set[str]) -> set[str]:
 
 
 SOURCE_WEIGHTS: dict[str, float] = {
+    "local_lib": 100.0,
     "kuwo": 20.0,
     "netease": 18.0,
     "migu": 12.0,  # 实测免费曲目可稳定取链（见 scripts/probe_migu.py），上调一档

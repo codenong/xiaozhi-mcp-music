@@ -12,6 +12,7 @@ from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 from music_mcp.cache import cache_store
 from music_mcp.config import settings
+from music_mcp.local_library import local_library
 from music_mcp.local_player import player
 from music_mcp.mcp_server import MCPServer, MCPError
 from music_mcp.models import PlayResult, Song
@@ -23,7 +24,7 @@ from music_mcp.utils import compact_json, truncate_text
 
 logger = logging.getLogger("music_mcp.app")
 
-SOURCE_CHOICES = ["auto", *manager.names]
+SOURCE_CHOICES = ["auto", "local_lib", *manager.names]
 
 
 def _text(text: str) -> dict:
@@ -161,6 +162,9 @@ async def _cached_search(query: str, limit: int, source: Optional[str]) -> List[
 
 
 async def _cached_resolve(song: Song, force_refresh: bool = False) -> Tuple[PlayResult, bool]:
+    if song.source == "local_lib":
+        play_url = str((song.extra or {}).get("play_url") or "")
+        return PlayResult(url=play_url, mime_type="audio/mpeg"), False
     if not force_refresh and song.song_id:
         cached = await asyncio.to_thread(cache_store.get_play_url, song.source, song.song_id)
         if cached is not None:
@@ -179,12 +183,27 @@ async def _search_song(args: dict) -> dict:
     limit = int(args.get("limit", 8) or 8)
     limit = max(1, min(limit, 20))
     source_raw = str(args.get("source", "auto") or "auto").strip()
-    source = source_raw if source_raw in manager.names else None
+    source = source_raw if (source_raw in manager.names or source_raw == "local_lib") else None
     if not query:
         return _tool_result(["请提供搜索关键词 query"], {"songs": []}, is_error=True)
-    # 多抓一些：auto 时每个音源约取 6~10 条，过滤掉 DJ/伴奏等之后仍有足够候选
-    fetch_limit = min(40, max(limit * 4, 24)) if source is None else min(20, max(limit * 2, 10))
-    raw_songs = await _cached_search(query, limit=fetch_limit, source=source)
+    if source == "local_lib":
+        raw_songs = await local_library.search_songs(query, limit=limit)
+    else:
+        # 多抓一些：auto 时每个音源约取 6~10 条，过滤掉 DJ/伴奏等之后仍有足够候选
+        fetch_limit = min(40, max(limit * 4, 24)) if source is None else min(20, max(limit * 2, 10))
+        local_task = (
+            local_library.search_songs(query, limit=limit)
+            if (source is None and local_library.enabled)
+            else None
+        )
+        if local_task is not None:
+            local_songs, remote_songs = await asyncio.gather(
+                local_task,
+                _cached_search(query, limit=fetch_limit, source=source),
+            )
+            raw_songs = _merge_unique_songs(local_songs, remote_songs)
+        else:
+            raw_songs = await _cached_search(query, limit=fetch_limit, source=source)
     songs = filter_and_rank_songs(raw_songs, query)[:limit]
     logger.info("[search_song] 原始 %d 条 → 过滤排序后 %d 条", len(raw_songs), len(songs))
     _log_candidates("search_song", query, songs, limit)
@@ -343,6 +362,7 @@ async def _resolve_candidates(
     artist: str = "",
     version: str = "",
     allow_cover: bool = False,
+    skip_local: bool = False,
 ) -> _Resolved:
     """构造候选歌曲列表。
 
@@ -376,6 +396,53 @@ async def _resolve_candidates(
             if found_artist:
                 target_artist = found_artist
 
+    version_l = target_version.lower()
+    instrumental_req = bool(version_l) and any(w in version_l for w in _INSTRUMENTAL_WORDS)
+
+    if not skip_local and local_library.enabled and source in (None, "local_lib") and query:
+        local_songs = await local_library.search_songs(
+            query=query,
+            artist=target_artist,
+            version=target_version,
+            limit=10,
+        )
+        if local_songs:
+            if target_artist and (instrumental_req or not target_version):
+                ranked_local = filter_and_rank_songs(
+                    local_songs,
+                    query,
+                    allow_fallback=True,
+                    target_artist=target_artist,
+                    target_version=target_version if instrumental_req else "",
+                    include_soft=True,
+                )
+                tiers_l: Dict[str, List[Song]] = {"original": [], "instrumental": [], "cover": []}
+                for s in ranked_local:
+                    tiers_l[classify_tier(s, target_artist)].append(s)
+                if allow_cover:
+                    local_ordered = tiers_l["original"] + tiers_l["instrumental"] + tiers_l["cover"]
+                    local_mode = "all"
+                elif instrumental_req:
+                    local_ordered = tiers_l["instrumental"]
+                    local_mode = "instrumental"
+                else:
+                    local_ordered = tiers_l["original"]
+                    local_mode = "original"
+                if local_ordered or source == "local_lib":
+                    return _Resolved(local_ordered, target_artist, local_mode, tiers_l)
+            else:
+                ranked_local = filter_and_rank_songs(
+                    local_songs,
+                    query,
+                    allow_fallback=True,
+                    target_artist=target_artist,
+                    target_version=target_version,
+                )
+                if ranked_local or source == "local_lib":
+                    return _Resolved(ranked_local, target_artist, "plain", {})
+        if source == "local_lib":
+            return _Resolved([], target_artist, "plain", {})
+
     search_terms = []
     if target_artist or target_version:
         combined_q = " ".join(p for p in (target_artist, query, target_version) if p).strip()
@@ -394,9 +461,6 @@ async def _resolve_candidates(
         matched = [s for s in songs if s.song_id == song_id]
         if matched:
             return _Resolved(matched, target_artist, "plain", {})
-
-    version_l = target_version.lower()
-    instrumental_req = bool(version_l) and any(w in version_l for w in _INSTRUMENTAL_WORDS)
 
     if target_artist and (instrumental_req or not target_version):
         ranked_all = filter_and_rank_songs(
@@ -506,7 +570,7 @@ async def _play_song(args: dict) -> dict:
     version = str(args.get("version", "") or "").strip()
     allow_cover = bool(args.get("allow_cover", False))
     source_raw = str(args.get("source", "auto") or "auto").strip()
-    source = source_raw if source_raw in manager.names else None
+    source = source_raw if (source_raw in manager.names or source_raw == "local_lib") else None
 
     if not query and not song_id:
         return _tool_result(
@@ -563,6 +627,10 @@ async def _play_song(args: dict) -> dict:
                     logger.info("[play_song] ✘ 跳过 #%d/%d：直链验证失败 | %s", rank, len(tries), _fmt_song(song))
                     continue
             _log_selected("play_song", rank, len(tries), song, play.url)
+            if song.source != "local_lib" and local_library.enabled:
+                vtag = classify_tier(song, target_artist) if target_artist else ("instrumental" if version else "original")
+                task = asyncio.create_task(local_library.ingest_song(song, play.url, version_tags=vtag))
+                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             song_label = f"{song.title} - {song.artist}" if song.artist else song.title
             if settings.auto_play_local and player.available:
                 msg = player.play(play.url, song_label)
@@ -616,6 +684,52 @@ async def _play_song(args: dict) -> dict:
             last_error = str(exc)
             logger.warning("解析 %s 播放地址失败: %s", song.title, exc)
 
+    if source is None and tries and all(s.source == "local_lib" for s in tries):
+        logger.info("[play_song] 本地曲库候选均不可用，回退第三方音源重搜")
+        remote_resolved = await _resolve_candidates(
+            query, song_id, None, artist=artist, version=version, allow_cover=allow_cover, skip_local=True
+        )
+        if remote_resolved.candidates:
+            for rank, song in enumerate(remote_resolved.candidates[:max_tries], 1):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    play, _ = await _cached_resolve(song)
+                    if not play.url or not await _verify_url(play.url):
+                        continue
+                    _log_selected("play_song", rank, len(remote_resolved.candidates[:max_tries]), song, play.url)
+                    if local_library.enabled:
+                        vtag = classify_tier(song, remote_resolved.target_artist) if remote_resolved.target_artist else "original"
+                        task = asyncio.create_task(local_library.ingest_song(song, play.url, version_tags=vtag))
+                        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                    structured = {
+                        "playing": False,
+                        "resolved": True,
+                        "song": _song_public(song),
+                        "play_url": play.url,
+                        "mime_type": play.mime_type,
+                        "source": song.source_name,
+                    }
+                    texts = [
+                        compact_json(
+                            {
+                                "playing": False,
+                                "resolved": True,
+                                "title": song.title,
+                                "artist": song.artist,
+                                "play_url": play.url,
+                                "next_action": "请立即调用设备端工具 self.music.play_url(url=play_url, title=title) 开始播放",
+                            }
+                        )
+                    ]
+                    return _tool_result(
+                        texts,
+                        structured,
+                        resource_link=_resource_link(song, play.url, play.mime_type),
+                    )
+                except Exception as exc:
+                    last_error = str(exc)
+
     if mode in ("original", "instrumental"):
         return _tier_fallback_result(query or song_id, target_artist, tiers, mode, last_error)
 
@@ -658,6 +772,9 @@ async def _get_play_url(args: dict) -> dict:
 
 async def _list_sources(args: dict) -> dict:
     health = await manager.health()
+    local_status = await local_library.health()
+    if local_status is not None:
+        health = {"local_lib": local_status, **health}
     payload = [
         {
             "name": name,
@@ -668,6 +785,20 @@ async def _list_sources(args: dict) -> dict:
     ]
     text = compact_json(payload)
     return _tool_result([f"可用音源 {len(payload)} 个：\n" + text], {"sources": payload})
+
+
+async def _delete_cached_song(args: dict) -> dict:
+    song_id = str(args.get("song_id", "") or "").strip()
+    title = str(args.get("title", "") or "").strip()
+    if not song_id:
+        return _tool_result(["请提供要删除的本地曲库歌曲 song_id"], {"deleted": False}, is_error=True)
+    if not local_library.enabled:
+        return _tool_result(["未配置 LOCAL_LIBRARY_URL，本地曲库未启用"], {"deleted": False}, is_error=True)
+    ok = await local_library.delete_song(song_id)
+    label = f"「{title}」(id={song_id})" if title else f"id={song_id}"
+    if ok:
+        return _tool_result([f"已从本地曲库删除 {label}，下次点播将重新从在线音源获取。"], {"deleted": True, "song_id": song_id})
+    return _tool_result([f"未找到或未能删除本地曲库记录 {label}。"], {"deleted": False, "song_id": song_id}, is_error=True)
 
 
 async def _local_player_control(args: dict) -> dict:
@@ -764,6 +895,20 @@ def build_server() -> MCPServer:
             },
         },
         _get_play_url,
+    )
+
+    server.add_tool(
+        "delete_cached_song",
+        "从本地持久化曲库删除错歌或低质量缓存（当用户说放错了、删除本地缓存时调用）。",
+        {
+            "type": "object",
+            "properties": {
+                "song_id": {"type": "string", "description": "本地曲库歌曲 ID"},
+                "title": {"type": "string", "description": "可选：歌曲名，用于确认提示"},
+            },
+            "required": ["song_id"],
+        },
+        _delete_cached_song,
     )
 
     server.add_tool(
