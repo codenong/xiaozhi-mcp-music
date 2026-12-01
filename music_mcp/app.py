@@ -17,7 +17,7 @@ from music_mcp.local_player import player
 from music_mcp.mcp_server import MCPServer, MCPError
 from music_mcp.models import PlayResult, Song
 from music_mcp.original_artist import lookup_original_artist
-from music_mcp.ranking import classify_tier, filter_and_rank_songs
+from music_mcp.ranking import classify_tier, filter_and_rank_songs, is_genre_label
 from music_mcp.resource_proxy import proxy
 from music_mcp.sources import manager
 from music_mcp.utils import compact_json, truncate_text
@@ -388,6 +388,10 @@ async def _resolve_candidates(
 
     target_artist = artist.strip()
     target_version = version.strip()
+    if target_artist and is_genre_label(target_artist):
+        # 「儿歌」「流行」之类是类别不是歌手，不能据此锁定原唱（也不能拿去搜本地曲库）；当作没填，由后台自行判断
+        logger.info("[resolve] artist=%r 是类别词而不是歌手，忽略（不锁定歌手）", target_artist)
+        target_artist = ""
 
     # 仅在用户未指定歌手和版本时，静默识别原唱歌手（LLM 没填 artist 时的兜底）
     if not target_artist and not target_version and not allow_cover and query:
@@ -857,7 +861,7 @@ def build_server() -> MCPServer:
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "纯歌名（如：凡人歌），或歌名关键词"},
-                "artist": {"type": "string", "description": "歌手或演奏者。用户明确指定时按用户说的填；用户只说了歌名时，请凭你的记忆填写这首歌的原唱歌手（MCP 据此锁定原唱，避免返回翻唱版）；确实想不起来才留空，由后台尝试自动识别"},
+                "artist": {"type": "string", "description": "歌手或演奏者的人名/团体名。用户明确指定时按用户说的填；用户只说了歌名时，填这首歌公认原唱的真实人名或团体名（如 晴天→周杰伦），MCP 据此锁定原唱、避免返回翻唱版。不能是类别词（儿歌、童谣、流行、纯音乐等）；没有固定原唱的歌（如 采蘑菇的小姑娘）或你拿不准时留空，后台会自行判断，不要硬猜"},
                 "version": {"type": "string", "description": "可选：用户明确指定的版本或乐器，如 钢琴演奏、DJ、Live；用户同意改听曲子/纯音乐版时填 器乐；用户未提及则留空"},
                 "allow_cover": {"type": "boolean", "description": "可选：是否允许在原唱和曲子版都无免费源时直接播放翻唱版，默认 false；仅在用户说“随便放一个翻唱”时传 true"},
                 "song_id": {"type": "string", "description": "search_song 返回的歌曲 ID（可选）"},

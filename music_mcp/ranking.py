@@ -188,6 +188,24 @@ def _requested_tags(query_lower: str, tags: Iterable[str]) -> set[str]:
     return {tag for tag in tags if tag in query_lower}
 
 
+# 大模型有时会把"类别"当成歌手填进 artist（如《采蘑菇的小姑娘》填"儿歌"）。这些词不是歌手，不能用来锁定原唱。
+GENRE_LABELS: frozenset[str] = frozenset({
+    "儿歌", "童谣", "儿童歌曲", "儿童歌", "少儿", "少儿歌曲", "幼儿歌曲", "民歌", "红歌", "戏曲",
+    "流行", "流行歌曲", "流行音乐", "经典", "经典老歌", "老歌", "怀旧", "怀旧金曲", "金曲",
+    "纯音乐", "轻音乐", "器乐", "钢琴曲", "古典", "古风", "摇滚", "民谣", "说唱", "嘻哈", "电音", "舞曲", "dj",
+    "群星", "佚名", "未知", "不详", "不明", "原唱", "歌手", "各种艺术家", "various artists", "unknown",
+})
+
+
+def is_genre_label(artist: str) -> bool:
+    """artist 是否只由类别词构成（如"儿歌"、"儿歌 童谣"），而不是真实的歌手/团体名。"""
+    text = _strip_html(artist or "").strip().lower()
+    if text in GENRE_LABELS:  # 整串就是一个类别词（含 "various artists" 这种带空格的）
+        return True
+    parts = [p for p in re.split(r"[\s/、,&，;；+]+", text) if p]
+    return bool(parts) and all(p in GENRE_LABELS for p in parts)
+
+
 def _artist_parts(artist: str) -> list[str]:
     cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", _strip_html(artist))
     return [p.strip().lower() for p in re.split(r"[/、,&]+", cleaned) if p.strip()]
