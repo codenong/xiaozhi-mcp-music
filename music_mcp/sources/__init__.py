@@ -14,6 +14,7 @@ from .kuwo import KuwoSource
 from .netease import NeteaseSource
 from .migu import MiguSource
 from .kugou import KugouSource
+from .qq import QQSource
 
 logger = logging.getLogger("music_mcp.sources")
 
@@ -24,6 +25,7 @@ def _source_classes() -> Dict[str, type]:
         "netease": NeteaseSource,
         "migu": MiguSource,
         "kugou": KugouSource,
+        "qq": QQSource,
     }
 
 

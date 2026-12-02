@@ -37,7 +37,7 @@ def _int(name: str, default: int) -> int:
 @dataclass
 class Settings:
     enabled_sources: List[str] = field(
-        default_factory=lambda: [s.strip() for s in os.getenv("MUSIC_SOURCES", "kuwo,netease,migu,kugou").split(",") if s.strip()]
+        default_factory=lambda: [s.strip() for s in os.getenv("MUSIC_SOURCES", "kuwo,netease,migu,kugou,qq").split(",") if s.strip()]
     )
     source_timeout: int = _int("SOURCE_TIMEOUT", 15)
     http_proxy: Optional[str] = os.getenv("HTTP_PROXY") or os.getenv("HTTPS_PROXY")
