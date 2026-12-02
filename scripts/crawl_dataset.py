@@ -510,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-own-sources", type=int, default=2,
                    help="查询本身至少在几个音源里搜到才允许从它扩展（防止从模糊匹配的垃圾查询继续滚雪球），默认 2；1 表示不限制")
     p.add_argument("--per-artist-cap", type=int, default=12, help="每个歌手每类最多入队几首，防止被大歌手占满，默认 12")
-    p.add_argument("--min-interval", type=float, default=1.0, help="每个音源的最小请求间隔（秒），默认 1.0")
+    p.add_argument("--min-interval", type=float, default=5.0, help="每个音源的最小请求间隔（秒），默认 1.0")
     p.add_argument("--timeout", type=float, default=15.0, help="单次搜索超时（秒）")
     p.add_argument("--max-consecutive-failures", type=int, default=5, help="连续全部音源失败多少次就中止，默认 5")
     p.add_argument("--save-every", type=int, default=10, help="每多少条保存一次状态")

@@ -38,6 +38,7 @@ async def main() -> None:
             size = f"验证失败: {exc}"
         ok += 1
         print(f"{i:>2}. ✔ {s.title} - {s.artist} | {play.note} | {size}\n      {play.url[:110]}")
+        print(s)
         await asyncio.sleep(0.5)
     print(f"\n免费可取链 {ok}/{len(songs)} 首")
 
