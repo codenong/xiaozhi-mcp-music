@@ -22,6 +22,7 @@ class NeteaseSource(MusicSource):
     display_name = "网易云音乐"
 
     SEARCH_URL = "https://music.163.com/api/search/get/web"
+    CLOUDSEARCH_URL = "https://music.163.com/api/cloudsearch/pc"
 
     def __init__(self) -> None:
         self._client = httpx.AsyncClient(
@@ -31,6 +32,7 @@ class NeteaseSource(MusicSource):
             headers={
                 "User-Agent": settings.user_agent,
                 "Referer": "https://music.163.com/",
+                "Cookie": "os=pc; appver=2.9.7",
                 "Accept": "application/json, text/plain, */*",
             },
         )
@@ -44,9 +46,13 @@ class NeteaseSource(MusicSource):
             "limit": str(limit),
         }
         try:
-            resp = await self._client.get(self.SEARCH_URL, params=params)
+            resp = await self._client.post(self.SEARCH_URL, data=params)
             resp.raise_for_status()
             data = resp.json()
+            if data.get("code") == 405:
+                fb = await self._client.post(self.CLOUDSEARCH_URL, data=params)
+                fb.raise_for_status()
+                data = fb.json()
         except Exception as exc:
             raise SourceError(f"网易云搜索失败: {exc}") from exc
 

@@ -382,17 +382,24 @@ def pick_next_titles(
 class Throttle:
     """每个音源一个最小请求间隔（含随机抖动），不同音源之间并行。"""
 
-    def __init__(self, min_interval: float, jitter: float = 0.4) -> None:
+    def __init__(
+        self,
+        min_interval: float,
+        jitter: float = 0.4,
+        per_source_min: Optional[Dict[str, float]] = None,
+    ) -> None:
         self.min_interval = min_interval
         self.jitter = jitter
+        self.per_source_min = per_source_min or {}
         self._next: Dict[str, float] = {}
         self._lock = asyncio.Lock()
 
     async def wait(self, name: str) -> None:
+        interval = max(self.min_interval, self.per_source_min.get(name, 0.0)) if self.min_interval > 0 else 0.0
         async with self._lock:
             now = time.monotonic()
             start = max(now, self._next.get(name, 0.0))
-            self._next[name] = start + self.min_interval + random.uniform(0, self.jitter) * (1 if self.min_interval else 0)
+            self._next[name] = start + interval + random.uniform(0, self.jitter) * (1 if interval else 0)
         delay = start - time.monotonic()
         if delay > 0:
             await asyncio.sleep(delay)
@@ -569,7 +576,7 @@ async def run(args: argparse.Namespace) -> Dict[str, int]:
     state = load_state(state_path)
     seen, counts = scan_existing(raw_dir)
     seen |= set(state.get("seen", []))
-    throttle = Throttle(args.min_interval)
+    throttle = Throttle(args.min_interval, per_source_min={"netease": getattr(args, "netease_interval", 12.0)})
     cats = args.categories or list(CATEGORIES)
     try:
         for cat in cats:
@@ -590,7 +597,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-own-sources", type=int, default=2,
                    help="查询本身至少在几个音源里搜到才允许从它扩展（防止从模糊匹配的垃圾查询继续滚雪球），默认 2；1 表示不限制")
     p.add_argument("--per-artist-cap", type=int, default=12, help="每个歌手每类最多入队几首，防止被大歌手占满，默认 12")
-    p.add_argument("--min-interval", type=float, default=5.0, help="每个音源的最小请求间隔（秒），默认 1.0")
+    p.add_argument("--min-interval", type=float, default=5.0, help="每个音源的最小请求间隔（秒），默认 5.0")
+    p.add_argument("--netease-interval", type=float, default=12.0, help="网易云单独最小请求间隔（秒），防止 code=405 限流，默认 12.0")
     p.add_argument("--timeout", type=float, default=15.0, help="单次搜索超时（秒）")
     p.add_argument("--max-consecutive-failures", type=int, default=5, help="连续全部音源失败多少次就中止，默认 5")
     p.add_argument("--save-every", type=int, default=10, help="每多少条保存一次状态")
