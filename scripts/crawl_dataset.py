@@ -375,6 +375,8 @@ def scan_existing(raw_dir: Path) -> Tuple[set, Dict[str, int]]:
     seen: set = set()
     counts: Dict[str, int] = defaultdict(int)
     for f in raw_dir.glob("*.jsonl"):
+        if f.name.endswith(".v2.jsonl"):  # 旧版 --upgrade 曾把产物写在 raw/ 里，不能重复计数
+            continue
         for line in f.read_text(encoding="utf-8").splitlines():
             try:
                 rec = json.loads(line)
@@ -383,6 +385,48 @@ def scan_existing(raw_dir: Path) -> Tuple[set, Dict[str, int]]:
             seen.add(rec.get("key", ""))
             counts[rec.get("category", f.stem)] += 1
     return seen, counts
+
+
+def entry_is_weak(rec: Dict[str, Any], min_own_sources: int) -> bool:
+    """查询本身在 <min_own_sources 个音源里搜到本曲 → 弱查询（旧数据没有 weak 字段，一律按候选重算）。"""
+    return len({c["source"] for c in rec["candidates"] if c["key"] == rec["key"]}) < min_own_sources
+
+
+def entry_main_artist(rec: Dict[str, Any]) -> str:
+    """该查询本曲的主要歌手（本曲各录音里出现音源最多的那个）。"""
+    for g in group_candidates(rec["candidates"]):
+        if g["key"] == rec["key"] and g["recordings"]:
+            return g["recordings"][0]["artist"]
+    return ""
+
+
+def rebuild_frontier(path: Path, cat: str, seen: set, artists: Dict[str, int], args: argparse.Namespace) -> List[List[Any]]:
+    """从已有 JSONL 重建待搜队列（离线，不联网）：对每个已采集的非弱查询重新挑选还没搜过的子查询。
+    状态文件丢失、或剔除漂移条目之后，靠它接着滚雪球，而不是只能从种子重来。"""
+    if not path.exists():
+        return []
+    recs = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            recs.append(json.loads(line))
+        except ValueError:
+            continue
+    for rec in recs:                       # 已经搜过的子查询占用歌手配额
+        if rec.get("depth", 0) > 0:
+            a = entry_main_artist(rec)
+            if a:
+                artists[a] = artists.get(a, 0) + 1
+    allowed = CATEGORIES[cat].get("scripts")  # type: ignore[assignment]
+    out: List[List[Any]] = []
+    for rec in recs:
+        if rec.get("depth", 0) >= args.max_depth or entry_is_weak(rec, args.min_own_sources):
+            continue
+        for t, k, artist in pick_next_titles(rec["candidates"], rec["key"], seen, artists, args.expand,
+                                             args.per_artist_cap, allowed):
+            seen.add(k)
+            out.append([t, rec.get("depth", 0) + 1, rec["query"]])
+            artists[artist] = artists.get(artist, 0) + 1
+    return out
 
 
 async def crawl_category(cat: str, args: argparse.Namespace, state: Dict[str, Any], throttle: Throttle,
@@ -396,6 +440,8 @@ async def crawl_category(cat: str, args: argparse.Namespace, state: Dict[str, An
             if k and k not in seen:
                 seen.add(k)
                 cs["frontier"].append([s, 0, ""])
+        # 状态文件不存在但已有数据：从已有记录重建队列，雪球才能接着滚
+        cs["frontier"] += rebuild_frontier(raw_dir / f"{cat}.jsonl", cat, seen, cs["artists"], args)
     out_path = raw_dir / f"{cat}.jsonl"
     fails = 0
     while cs["frontier"] and counts[cat] < args.per_category:

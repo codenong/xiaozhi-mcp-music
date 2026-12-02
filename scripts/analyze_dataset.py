@@ -3,10 +3,12 @@
 用法：
     python -m scripts.analyze_dataset dataset/raw/cantonese.jsonl
     python -m scripts.analyze_dataset dataset/raw/cantonese.jsonl --chains 20   # 多打印一些漂移路径
-    python -m scripts.analyze_dataset dataset/raw/cantonese.jsonl --upgrade     # 旧格式(v1)升级为 v2，写到 *.v2.jsonl
+    python -m scripts.analyze_dataset dataset/raw/cantonese.jsonl --upgrade     # 重算为 v2，写到 dataset/v2/cantonese.jsonl
+    python -m scripts.analyze_dataset dataset/raw/cantonese.jsonl --upgrade --prune   # 同时剔除漂移条目及其后代
 
 v1 → v2 的区别：银标签从「按标题分组」改为「按（标题，歌手）的录音分组」，并补上 script / weak 字段。
-旧数据不需要重新采集，用 --upgrade 就能重算。
+--upgrade 不会改动原文件，输出写到与 raw/ 平级的 v2/ 目录（不能放在 raw/ 里，否则采集器会重复计数）。
+--prune 按新规则「重放」一遍：文字不属于本类别的查询、以及从它或从弱查询扩展出来的所有后代都剔除（种子永远保留）。
 """
 
 from __future__ import annotations
@@ -155,11 +157,52 @@ def upgrade(records: List[Dict[str, Any]], min_own_sources: int = 2) -> List[Dic
     return out
 
 
+def prune(records: List[Dict[str, Any]], category: str, min_own_sources: int = 2):
+    """按新规则重放：剔除 ① 文字不属于本类别的查询 ② 父查询是弱查询的 ③ 祖先已被剔除的。种子永远保留。
+    返回 (保留的记录, [(被剔除的记录, 原因)])，保留记录的相对顺序不变。"""
+    allowed = (CATEGORIES.get(category) or {}).get("scripts")
+    by_query = {r["query"]: r for r in records}
+    keep: Dict[str, bool] = {}
+    reasons: Dict[str, str] = {}
+
+    def weak(r: Dict[str, Any]) -> bool:
+        return len({c["source"] for c in r["candidates"] if c["key"] == r["key"]}) < min_own_sources
+
+    def decide(r: Dict[str, Any], stack: tuple = ()) -> bool:
+        q = r["query"]
+        if q in keep:
+            return keep[q]
+        if q in stack:
+            keep[q], reasons[q] = False, "父子关系成环"
+            return False
+        ok, why = True, ""
+        if r.get("depth", 0) > 0 and r.get("parent"):
+            parent = by_query.get(r["parent"])
+            if parent is None:
+                ok, why = False, "父查询缺失"
+            elif not decide(parent, stack + (q,)):
+                ok, why = False, "祖先已被剔除"
+            elif weak(parent):
+                ok, why = False, "父查询是弱查询（不应从它扩展）"
+        if ok and r.get("depth", 0) > 0 and allowed and (r.get("script") or script_of(r["query"])) not in allowed:
+            ok, why = False, "文字不属于本类别"
+        keep[q] = ok
+        if not ok:
+            reasons[q] = why
+        return ok
+
+    kept = [r for r in records if decide(r)]
+    dropped = [(r, reasons[r["query"]]) for r in records if not keep[r["query"]]]
+    return kept, dropped
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="数据集体检")
     ap.add_argument("file")
     ap.add_argument("--chains", type=int, default=8, help="最多打印几条漂移路径")
-    ap.add_argument("--upgrade", action="store_true", help="把旧格式升级为 v2，写到 <文件名>.v2.jsonl")
+    ap.add_argument("--upgrade", action="store_true", help="把旧格式重算为 v2，写到与 raw/ 平级的 v2/ 目录（原文件不动）")
+    ap.add_argument("--prune", action="store_true", help="配合 --upgrade：剔除漂移条目及其后代、弱查询的后代")
+    ap.add_argument("--out-dir", default=None, help="升级产物目录，默认 <raw 的上级目录>/v2")
     args = ap.parse_args(argv)
     path = Path(args.file)
     records = load(path)
@@ -167,11 +210,20 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("文件为空或无法解析", file=sys.stderr)
         return 1
     if args.upgrade:
-        dst = path.with_name(path.stem + ".v2.jsonl")
+        out_dir = Path(args.out_dir) if args.out_dir else path.resolve().parent.parent / "v2"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        dst = out_dir / path.name
+        kept = records
+        if args.prune:
+            kept, dropped = prune(records, path.stem)
+            why = Counter(w for _, w in dropped)
+            print(f"剔除 {len(dropped)}/{len(records)} 条：{dict(why)}；保留 {len(kept)} 条")
+            for r, w in dropped[:5]:
+                print(f"   例：「{r['query']}」（depth={r.get('depth', 0)}，来自「{r.get('parent', '')}」）— {w}")
         with dst.open("w", encoding="utf-8") as f:
-            for r in upgrade(records):
+            for r in upgrade(kept):
                 f.write(json.dumps(r, ensure_ascii=False) + "\n")
-        print(f"已升级 {len(records)} 条 → {dst}")
+        print(f"已写入 {len(kept)} 条 → {dst}（原文件未改动）")
         return 0
     print_report(analyze(records, path.stem), args.chains)
     return 0

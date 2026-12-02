@@ -383,13 +383,95 @@ def test_analyze_finds_drift_chain_and_oversized_groups(tmp_path):
     analyze.print_report(rep)                                           # 不应抛异常
 
 
-def test_analyze_upgrade_v1_to_v2_and_cli(tmp_path, capsys):
-    path = tmp_path / "cantonese.jsonl"
-    recs = [_v1_record("红日", "", 0, [S("kuwo", "1", "红日", "李克勤", 250), S("netease", "1", "红日", "李克勤", 251)])]
+def _write(path, recs):
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+
+
+def test_analyze_upgrade_v1_to_v2_writes_to_sibling_dir_not_raw(tmp_path, capsys):
+    path = tmp_path / "raw" / "cantonese.jsonl"
+    _write(path, [_v1_record("红日", "", 0, [S("kuwo", "1", "红日", "李克勤", 250), S("netease", "1", "红日", "李克勤", 251)])])
     assert analyze.main([str(path)]) == 0 and "类别 cantonese" in capsys.readouterr().out
     assert analyze.main([str(path), "--upgrade"]) == 0
-    up = [json.loads(l) for l in (tmp_path / "cantonese.v2.jsonl").read_text(encoding="utf-8").splitlines()]
+    dst = tmp_path / "v2" / "cantonese.jsonl"                       # 与 raw/ 平级，不在 raw/ 里
+    up = [json.loads(l) for l in dst.read_text(encoding="utf-8").splitlines()]
     assert up[0]["v"] == 2 and up[0]["script"] == "cjk" and up[0]["weak"] is False
     assert up[0]["groups"][0]["recordings"][0]["silver"]["confidence"] == "medium"
     assert json.loads(path.read_text(encoding="utf-8").splitlines()[0])["v"] == 1     # 原文件不被改动
+    assert list((tmp_path / "raw").glob("*.v2.jsonl")) == [] and len(list((tmp_path / "raw").glob("*.jsonl"))) == 1
+
+
+# ---------- 剔除漂移条目及其后代 ----------
+
+def _two(q, src_pairs, parent="", depth=0, artist="某人"):
+    """构造一条记录：src_pairs 里的音源都搜到了标题 q（弱查询 = 只有一个音源搜到）。"""
+    songs = [S(src, str(i), q, artist, 240) for i, src in enumerate(src_pairs)]
+    return _v1_record(q, parent, depth, songs)
+
+
+def test_prune_removes_drifted_entries_and_all_descendants():
+    recs = [
+        _two("红日", ["kuwo", "netease"]),                                       # 种子
+        _two("富士山下", ["kuwo", "netease"], "红日", 1),                          # 正常
+        _two("Centerfield", ["kuwo", "netease"], "富士山下", 2),                   # 文字不符 → 剔除
+        _two("岁月如歌", ["kuwo", "netease"], "Centerfield", 3),                   # 后代（文字合格但来路不干净）→ 剔除
+        _two("乱码歌", ["kuwo"], "", 0),                                          # 弱种子：保留本身
+        _two("它的孩子", ["kuwo", "netease"], "乱码歌", 1),                         # 弱查询的后代 → 剔除
+        _two("孤儿歌", ["kuwo", "netease"], "不存在的父亲", 1),                      # 父查询缺失 → 剔除
+    ]
+    kept, dropped = analyze.prune(recs, "cantonese")
+    assert [r["query"] for r in kept] == ["红日", "富士山下", "乱码歌"]
+    why = {r["query"]: w for r, w in dropped}
+    assert why == {"Centerfield": "文字不属于本类别", "岁月如歌": "祖先已被剔除",
+                   "它的孩子": "父查询是弱查询（不应从它扩展）", "孤儿歌": "父查询缺失"}
+
+
+def test_prune_keeps_order_and_is_noop_on_clean_data():
+    recs = [_two("红日", ["kuwo", "netease"]), _two("富士山下", ["kuwo", "netease"], "红日", 1)]
+    kept, dropped = analyze.prune(recs, "cantonese")
+    assert kept == recs and dropped == []
+
+
+def test_cli_prune_summary_and_output(tmp_path, capsys):
+    path = tmp_path / "raw" / "cantonese.jsonl"
+    _write(path, [_two("红日", ["kuwo", "netease"]), _two("Centerfield", ["kuwo", "netease"], "红日", 1)])
+    assert analyze.main([str(path), "--upgrade", "--prune"]) == 0
+    out = capsys.readouterr().out
+    assert "剔除 1/2 条" in out and "文字不属于本类别" in out
+    kept = [json.loads(l)["query"] for l in (tmp_path / "v2" / "cantonese.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert kept == ["红日"]
+    assert len(path.read_text(encoding="utf-8").splitlines()) == 2        # 原文件不动
+
+
+# ---------- 采集器：不重复计数、状态丢失后能续爬 ----------
+
+def test_scan_existing_ignores_legacy_v2_files(tmp_path):
+    raw = tmp_path / "raw"
+    _write(raw / "t.jsonl", [{"category": "t", "key": "晴天"}])
+    _write(raw / "t.v2.jsonl", [{"category": "t", "key": "晴天"}, {"category": "t", "key": "星晴"}])   # 旧版 --upgrade 的产物
+    seen, counts = crawl.scan_existing(raw)
+    assert counts == {"t": 1} and seen == {"晴天"}
+
+
+def test_lost_state_still_continues_the_snowball(tmp_path, monkeypatch):
+    calls, _ = _setup(monkeypatch)
+    asyncio.run(crawl.run(_args(tmp_path, per_category=1)))
+    assert [r["query"] for r in _lines(tmp_path)] == ["晴天"]
+    (tmp_path / "state.json").unlink()                                  # 状态丢失
+    n = len(calls)
+    asyncio.run(crawl.run(_args(tmp_path, per_category=3)))
+    assert [r["query"] for r in _lines(tmp_path)] == ["晴天", "星晴", "龙卷风"]    # 队列从已有记录重建，雪球照常往下滚
+    assert "晴天" not in {q for _, q in calls[n:]}                        # 且不重复搜已经搜过的
+
+
+def test_rebuild_frontier_respects_script_gate_and_weak(tmp_path, monkeypatch):
+    world = {"红日": {"kuwo": [S("kuwo", "1", "红日", "李克勤", 250), S("kuwo", "2", "Centerfield", "John", 230)],
+                      "netease": [S("netease", "1", "红日", "李克勤", 251), S("netease", "2", "Centerfield", "John", 231)],
+                      "migu": []}}
+    _setup(monkeypatch, world=world, scripts=("cjk",), seeds=("红日",))
+    asyncio.run(crawl.run(_args(tmp_path, per_category=1)))
+    (tmp_path / "state.json").unlink()
+    args = _args(tmp_path, per_category=5)
+    seen, _ = crawl.scan_existing(tmp_path / "raw")
+    fr = crawl.rebuild_frontier(tmp_path / "raw" / "t.jsonl", "t", seen, {}, args)
+    assert fr == []                                                      # Centerfield 文字不符，不会被重新排进队列
