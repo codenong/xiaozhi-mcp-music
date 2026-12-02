@@ -142,8 +142,9 @@ WORLD = {
 
 
 class FakeSource:
-    def __init__(self, name, calls, fail=False, accepts_restricted=False):
+    def __init__(self, name, calls, fail=False, accepts_restricted=False, world=None):
         self.name, self.calls, self.fail = name, calls, fail
+        self.world = WORLD if world is None else world
         self.restricted_seen = []
         if accepts_restricted:
             async def search(query, limit=20, include_restricted=False):
@@ -155,17 +156,18 @@ class FakeSource:
         self.calls.append((self.name, query))
         if self.fail:
             raise RuntimeError("boom")
-        return WORLD.get(query, {}).get(self.name, [])
+        return self.world.get(query, {}).get(self.name, [])
 
     async def search(self, query, limit=20):
         return await self._search(query, limit)
 
 
-def _setup(monkeypatch, fail=False):
+def _setup(monkeypatch, fail=False, world=None, scripts=None, seeds=("晴天",)):
     calls = []
-    sources = {n: FakeSource(n, calls, fail=fail, accepts_restricted=(n == "migu")) for n in ("kuwo", "netease", "migu")}
+    sources = {n: FakeSource(n, calls, fail=fail, accepts_restricted=(n == "migu"), world=world)
+               for n in ("kuwo", "netease", "migu")}
     monkeypatch.setattr(crawl, "manager", types.SimpleNamespace(names=list(sources), sources=sources))
-    monkeypatch.setattr(crawl, "CATEGORIES", {"t": {"name": "测试", "seeds": ["晴天"]}})
+    monkeypatch.setattr(crawl, "CATEGORIES", {"t": {"name": "测试", "seeds": list(seeds), "scripts": scripts}})
     return calls, sources
 
 
@@ -192,7 +194,10 @@ def test_crawl_snowballs_and_records_everything(tmp_path, monkeypatch):
     assert all(first["sources"][s]["error"] is None for s in first["sources"])
     # 分组与银标签：晴天 在 3 个音源，酷我/网易云时长一致 → 有银标签；Live 版带标记
     g = next(g for g in first["groups"] if g["key"] == "晴天")
-    assert g["n_sources"] == 3 and g["silver"]["confidence"] == "medium" and g["silver"]["best"] in (0, 4)
+    assert g["n_sources"] == 3 and g["n_artists"] == 1
+    rec = g["recordings"][0]                       # 录音 = 同标题 + 同歌手
+    assert rec["artist"] == "周杰伦" and rec["silver"]["confidence"] == "medium" and rec["silver"]["best"] in (0, 4)
+    assert first["v"] == 2 and first["script"] == "cjk" and first["weak"] is False
     live = next(c for c in first["candidates"] if c["title"] == "晴天 (Live)")
     assert live["markers"] == ["live"]
     # 声明了 include_restricted 的音源会被要求保留付费曲
@@ -266,3 +271,125 @@ def test_seed_table_is_sane():
     assert all(keys) and len(keys) == len(set(keys)), "种子在类别之间不能重复（重复会浪费配额）"
     for must in ("kids_cn", "kids_en", "cartoon_cn", "lullaby"):   # 设备面向儿童，这些类别必须有
         assert must in cats
+
+
+
+# ---------- 回归：类别漂移（粤语类被带到英文棒球歌） ----------
+
+def test_script_of():
+    assert crawl.script_of("海阔天空") == "cjk"
+    assert crawl.script_of("Centerfield") == "latin"
+    assert crawl.script_of("アイドル") == "kana"
+    assert crawl.script_of("소원을 말해봐") == "hangul"
+    assert crawl.script_of("12345") == "other"
+
+
+def test_pick_next_titles_script_gate():
+    cands = [_cand("kuwo", "Centerfield", "John Fogerty"), _cand("kugou", "Centerfield", "John Fogerty"),
+             _cand("kuwo", "富士山下", "陈奕迅"), _cand("netease", "富士山下", "陈奕迅")]
+    free = crawl.pick_next_titles(cands, "x", set(), {}, k=10, per_artist_cap=12)
+    gated = crawl.pick_next_titles(cands, "x", set(), {}, k=10, per_artist_cap=12, allowed_scripts=("cjk",))
+    assert {t for t, _, _ in free} == {"Centerfield", "富士山下"}
+    assert [t for t, _, _ in gated] == ["富士山下"]                       # 英文歌不进入粤语类的雪球
+
+
+def test_crawl_does_not_drift_into_other_language(tmp_path, monkeypatch):
+    world = {"红日": {"kuwo": [S("kuwo", "1", "红日", "李克勤", 250), S("kuwo", "2", "Centerfield", "John Fogerty", 230)],
+                      "netease": [S("netease", "1", "红日", "李克勤", 251), S("netease", "2", "Centerfield", "John Fogerty", 231)],
+                      "migu": []}}
+    calls, _ = _setup(monkeypatch, world=world, scripts=("cjk",), seeds=("红日",))
+    asyncio.run(crawl.run(_args(tmp_path, per_category=10)))
+    assert [r["query"] for r in _lines(tmp_path)] == ["红日"]            # Centerfield 虽然在两个音源出现，也不会被搜
+    assert "Centerfield" not in {q for _, q in calls}
+    rec = _lines(tmp_path)[0]
+    assert any(c["title"] == "Centerfield" for c in rec["candidates"])    # 但仍作为候选被记录（可当难负样本）
+
+
+def test_without_script_gate_it_would_drift(tmp_path, monkeypatch):
+    world = {"红日": {"kuwo": [S("kuwo", "1", "红日", "李克勤", 250), S("kuwo", "2", "Centerfield", "John Fogerty", 230)],
+                      "netease": [S("netease", "1", "红日", "李克勤", 251), S("netease", "2", "Centerfield", "John Fogerty", 231)],
+                      "migu": []}}
+    calls, _ = _setup(monkeypatch, world=world, scripts=None, seeds=("红日",))
+    asyncio.run(crawl.run(_args(tmp_path, per_category=10, min_own_sources=1)))
+    assert "Centerfield" in {q for _, q in calls}                         # 对照：不设约束就会漂移
+
+
+def test_weak_query_is_not_expanded(tmp_path, monkeypatch):
+    # 「乱码歌」在各音源都搜不到本曲（只有模糊匹配出的别的歌）→ 不从它扩展
+    world = {"乱码歌": {"kuwo": [S("kuwo", "1", "别的歌甲", "某人", 200), S("kuwo", "2", "别的歌乙", "某人", 200)],
+                        "netease": [S("netease", "1", "别的歌甲", "某人", 200), S("netease", "2", "别的歌乙", "某人", 200)],
+                        "migu": []}}
+    calls, _ = _setup(monkeypatch, world=world, seeds=("乱码歌",))
+    asyncio.run(crawl.run(_args(tmp_path, per_category=10)))
+    recs = _lines(tmp_path)
+    assert [r["query"] for r in recs] == ["乱码歌"] and recs[0]["weak"] is True
+
+
+# ---------- 回归：银标签不能把同名不同歌手的歌混在一起比较 ----------
+
+def test_silver_is_computed_per_recording_not_per_title():
+    # 38 个同名的 Centerfield，来自不同歌手/合辑，时长各不相同但总有几对恰好接近：
+    # 按标题混合比较会偶然凑出「跨音源一致 → high」；按（标题，歌手）分组就不会
+    sources = ["kuwo", "netease", "kugou", "migu"]
+    cands = []
+    for i in range(38):
+        cands.append({"i": i, "source": sources[i % 4], "song_id": str(i), "title": "Centerfield",
+                      "artist": f"歌手{i}", "album": "", "duration": 300 + (i * 5) % 17, "extra": {},
+                      "key": "centerfield", "markers": []})
+    # 旧做法（整组一起比）：确实会得到 high
+    assert crawl.silver_for_group(cands)["confidence"] == "high"
+    groups = crawl.group_candidates(cands)
+    assert len(groups) == 1 and groups[0]["n_artists"] == 38
+    assert all(r["silver"]["best"] is None for r in groups[0]["recordings"])   # 新做法：每个录音只有 1 个音源，没有银标签
+
+
+def test_silver_still_works_for_a_real_recording_among_noise():
+    cands = [
+        {"i": 0, "source": "netease", "title": "北京北京", "artist": "汪峰", "duration": 357, "extra": {}, "key": "北京北京", "markers": []},
+        {"i": 1, "source": "kugou", "title": "北京北京", "artist": "汪峰", "duration": 357, "extra": {}, "key": "北京北京", "markers": []},
+        {"i": 2, "source": "kuwo", "title": "北京北京", "artist": "汪峰", "duration": 356, "extra": {}, "key": "北京北京", "markers": []},
+        {"i": 3, "source": "kuwo", "title": "北京北京", "artist": "某翻唱歌手", "duration": 250, "extra": {}, "key": "北京北京", "markers": []},
+    ]
+    g = crawl.group_candidates(cands)[0]
+    top = g["recordings"][0]
+    assert top["artist"] == "汪峰" and top["silver"]["confidence"] == "high" and top["n_sources"] == 3
+
+
+# ---------- 数据集体检脚本 ----------
+
+analyze = _load("analyze_dataset_under_test", "scripts/analyze_dataset.py")
+
+
+def _v1_record(query, parent, depth, songs, category="cantonese"):
+    cands = [crawl.candidate_dict(i, s) for i, s in enumerate(songs)]
+    return {"v": 1, "category": category, "depth": depth, "parent": parent, "query": query, "key": crawl.title_key(query),
+            "sources": {"kuwo": {"n": 1, "ms": 5, "error": None}, "kugou": {"n": 1, "ms": 5, "error": "Timeout: x"}},
+            "candidates": cands, "groups": []}
+
+
+def test_analyze_finds_drift_chain_and_oversized_groups(tmp_path):
+    recs = [
+        _v1_record("红日", "", 0, [S("kuwo", "1", "红日", "李克勤", 250)]),
+        _v1_record("富士山下", "红日", 1, [S("kuwo", "2", "富士山下", "陈奕迅", 260)]),
+        _v1_record("Centerfield", "富士山下", 2,
+                   [S("kugou", str(i), "Centerfield", f"歌手{i}", 300 + i, extra={"privilege": 10 if i % 2 else 8}) for i in range(20)]),
+    ]
+    rep = analyze.analyze(recs, "cantonese")
+    assert [r["query"] for r in rep["off_script"]] == ["Centerfield"]
+    assert analyze.chain_of(rep["off_script"][0], rep["by_query"]) == ["红日", "富士山下", "Centerfield"]
+    assert rep["oversized"][0][:3] == ("Centerfield", "Centerfield", 20)
+    assert rep["sources"]["kugou"]["err"] == 3 and rep["sources"]["kugou"]["restricted"] == 10
+    assert rep["recordings_with_silver"] == 0
+    analyze.print_report(rep)                                           # 不应抛异常
+
+
+def test_analyze_upgrade_v1_to_v2_and_cli(tmp_path, capsys):
+    path = tmp_path / "cantonese.jsonl"
+    recs = [_v1_record("红日", "", 0, [S("kuwo", "1", "红日", "李克勤", 250), S("netease", "1", "红日", "李克勤", 251)])]
+    path.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n", encoding="utf-8")
+    assert analyze.main([str(path)]) == 0 and "类别 cantonese" in capsys.readouterr().out
+    assert analyze.main([str(path), "--upgrade"]) == 0
+    up = [json.loads(l) for l in (tmp_path / "cantonese.v2.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert up[0]["v"] == 2 and up[0]["script"] == "cjk" and up[0]["weak"] is False
+    assert up[0]["groups"][0]["recordings"][0]["silver"]["confidence"] == "medium"
+    assert json.loads(path.read_text(encoding="utf-8").splitlines()[0])["v"] == 1     # 原文件不被改动

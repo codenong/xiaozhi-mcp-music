@@ -3,8 +3,12 @@
 思路：
   1. 每个类别从一批种子歌名出发，用歌名搜索所有音源，记录全部原始候选（一条记录 = 一个歌名查询 + 它的所有候选）。
   2. 候选里「标题和当前查询不是同一首歌」的条目，筛掉噪声后，作为下一轮的查询（雪球）。
-  3. 候选按归一化标题分组，每组 = 同一首歌的不同版本；用「跨音源时长一致 + 无版本标记」自动产出银标签
-     （只是弱监督，不是真值，需要人工抽检）。
+  3. 候选按归一化标题分组（同名歌曲），组内再按歌手拆成「录音」；在同一个录音内用「跨音源时长一致 + 无版本标记」
+     自动产出银标签（只是弱监督，不是真值，需要人工抽检）。同名不同歌手的歌不能混在一起比时长，否则成员一多就会偶然凑出一致。
+
+防漂移：每个类别在 dataset_seeds.py 里声明允许的文字（如粤语类只允许汉字标题），不符的候选只记录、不进入雪球；
+查询本身在 <2 个音源里搜到本曲（模糊匹配出的垃圾查询）时不从它扩展（--min-own-sources）。
+采集后可用 python -m scripts.analyze_dataset <文件> 体检（漂移路径、过大的同名组、银标签覆盖率、音源失败率）。
 
 用法：
     python -m scripts.crawl_dataset --list-categories
@@ -41,7 +45,7 @@ try:  # python -m scripts.crawl_dataset
 except ImportError:  # python scripts/crawl_dataset.py
     from dataset_seeds import CATEGORIES  # type: ignore
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # ---------------------------------------------------------------------------
 # 标题归一化
@@ -64,6 +68,22 @@ def title_key(title: str) -> str:
     """去重用的键：小写，只保留汉字/字母/数字。"""
     # 汉字、日文假名、韩文、字母、数字都保留（否则《アイドル》这类标题会归一化成空串）
     return re.sub(r"[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afa-z0-9]", "", core_title(title).lower())
+
+
+def script_of(text: str) -> str:
+    """标题的主要文字：cjk（汉字）/ kana（假名）/ hangul（韩文）/ latin（字母）/ other。"""
+    counts: Counter = Counter()
+    for ch in text or "":
+        o = ord(ch)
+        if 0x4E00 <= o <= 0x9FFF:
+            counts["cjk"] += 1
+        elif 0x3040 <= o <= 0x30FF:
+            counts["kana"] += 1
+        elif 0xAC00 <= o <= 0xD7AF:
+            counts["hangul"] += 1
+        elif ch.isascii() and ch.isalpha():
+            counts["latin"] += 1
+    return counts.most_common(1)[0][0] if counts else "other"
 
 
 def first_artist(artist: str) -> str:
@@ -149,6 +169,48 @@ def silver_for_group(members: List[Dict[str, Any]]) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# 分组：标题级（同名歌曲）→ 录音级（同名同歌手，才可能是同一个录音）
+# ---------------------------------------------------------------------------
+
+
+def group_candidates(cands: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """把候选按归一化标题分组；组内再按主要歌手拆成「录音」，银标签只在同一录音内比较时长。
+
+    同名不同歌手的歌（原版、翻唱、重名的别的歌）混在一起比较时长，会因为成员多而偶然凑出「跨音源一致」，
+    所以银标签必须限定在同一个（标题，歌手）内。
+    """
+    by_key: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for c in cands:
+        if c["key"]:
+            by_key[c["key"]].append(c)
+    groups = []
+    for key, members in by_key.items():
+        by_artist: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+        for m in members:
+            by_artist[first_artist(m["artist"])].append(m)
+        recordings = [
+            {
+                "artist": artist,
+                "members": [m["i"] for m in ms],
+                "n_sources": len({m["source"] for m in ms}),
+                "silver": silver_for_group(ms),
+            }
+            for artist, ms in by_artist.items()
+        ]
+        recordings.sort(key=lambda r: (-r["n_sources"], -len(r["members"])))
+        groups.append({
+            "key": key,
+            "title": core_title(members[0]["title"]),
+            "members": [m["i"] for m in members],
+            "n_sources": len({m["source"] for m in members}),
+            "n_artists": len(by_artist),
+            "recordings": recordings,
+        })
+    groups.sort(key=lambda g: (-g["n_sources"], -len(g["members"])))
+    return groups
+
+
+# ---------------------------------------------------------------------------
 # 记录构建与下一轮种子选择（纯函数，便于离线测试）
 # ---------------------------------------------------------------------------
 
@@ -187,20 +249,7 @@ def build_entry(
     per_source: Dict[str, Dict[str, Any]], songs: List[Any],
 ) -> Dict[str, Any]:
     cands = [candidate_dict(i, s) for i, s in enumerate(songs)]
-    by_key: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for c in cands:
-        if c["key"]:
-            by_key[c["key"]].append(c)
-    groups = []
-    for key, members in by_key.items():
-        groups.append({
-            "key": key,
-            "title": core_title(members[0]["title"]),
-            "members": [m["i"] for m in members],
-            "n_sources": len({m["source"] for m in members}),
-            "silver": silver_for_group(members),
-        })
-    groups.sort(key=lambda g: (-g["n_sources"], -len(g["members"])))
+    groups = group_candidates(cands)
     return {
         "v": SCHEMA_VERSION,
         "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -209,6 +258,7 @@ def build_entry(
         "parent": parent,
         "query": query,
         "key": title_key(query),
+        "script": script_of(query),
         "sources": per_source,
         "candidates": cands,
         "groups": groups,
@@ -217,15 +267,17 @@ def build_entry(
 
 def pick_next_titles(
     cands: List[Dict[str, Any]], qkey: str, seen: set, artist_counts: Dict[str, int],
-    k: int, per_artist_cap: int,
+    k: int, per_artist_cap: int, allowed_scripts: Optional[Tuple[str, ...]] = None,
 ) -> List[Tuple[str, str, str]]:
-    """从当前查询的候选里挑下一轮的查询：标题与当前查询不是同一首歌、不是噪声、没出现过、
+    """从当前查询的候选里挑下一轮的查询：标题与当前查询不是同一首歌、不是噪声、没出现过、文字属于本类别，
     且在 ≥2 个音源出现或出现 ≥2 次（过滤一次性的垃圾标题）。返回 [(歌名, key, 主要歌手)]。"""
     stat: Dict[str, Dict[str, Any]] = {}
     for c in cands:
         key = c["key"]
         if not key or key == qkey or key in seen or looks_noisy(c["title"], c["artist"]):
             continue
+        if allowed_scripts and script_of(core_title(c["title"])) not in allowed_scripts:
+            continue  # 防漂移：不属于本类别文字的标题不进入雪球（仍会作为候选被记录）
         s = stat.setdefault(key, {"sources": set(), "n": 0, "artists": Counter(), "title": core_title(c["title"])})
         s["sources"].add(c["source"])
         s["n"] += 1
@@ -358,14 +410,17 @@ async def crawl_category(cat: str, args: argparse.Namespace, state: Dict[str, An
             continue
         fails = 0
         entry = build_entry(category=cat, query=title, depth=depth, parent=parent, per_source=per_source, songs=songs)
+        entry["weak"] = len({c["source"] for c in entry["candidates"] if c["key"] == entry["key"]}) < args.min_own_sources
         with out_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")
         counts[cat] += 1
 
         added = 0
-        if depth < args.max_depth:
+        # 搜不到本曲（模糊匹配出的垃圾查询）就不要从它继续扩展
+        if depth < args.max_depth and not entry["weak"]:
+            allowed = CATEGORIES[cat].get("scripts")  # type: ignore[assignment]
             for t, k, artist in pick_next_titles(entry["candidates"], entry["key"], seen, cs["artists"],
-                                                 args.expand, args.per_artist_cap):
+                                                 args.expand, args.per_artist_cap, allowed):
                 seen.add(k)
                 cs["frontier"].append([t, depth + 1, title])
                 cs["artists"][artist] = cs["artists"].get(artist, 0) + 1
@@ -406,6 +461,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=20, help="每个音源每次请求的条数，默认 20")
     p.add_argument("--max-depth", type=int, default=6, help="雪球最大层数，默认 6")
     p.add_argument("--expand", type=int, default=6, help="每个查询最多扩展出几个新查询，默认 6")
+    p.add_argument("--min-own-sources", type=int, default=2,
+                   help="查询本身至少在几个音源里搜到才允许从它扩展（防止从模糊匹配的垃圾查询继续滚雪球），默认 2；1 表示不限制")
     p.add_argument("--per-artist-cap", type=int, default=12, help="每个歌手每类最多入队几首，防止被大歌手占满，默认 12")
     p.add_argument("--min-interval", type=float, default=1.0, help="每个音源的最小请求间隔（秒），默认 1.0")
     p.add_argument("--timeout", type=float, default=15.0, help="单次搜索超时（秒）")
