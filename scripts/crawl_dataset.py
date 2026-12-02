@@ -1,0 +1,443 @@
+"""数据集采集：按类别种子做「雪球式」搜索，记录各音源返回的候选，为排序模型准备数据。
+
+思路：
+  1. 每个类别从一批种子歌名出发，用歌名搜索所有音源，记录全部原始候选（一条记录 = 一个歌名查询 + 它的所有候选）。
+  2. 候选里「标题和当前查询不是同一首歌」的条目，筛掉噪声后，作为下一轮的查询（雪球）。
+  3. 候选按归一化标题分组，每组 = 同一首歌的不同版本；用「跨音源时长一致 + 无版本标记」自动产出银标签
+     （只是弱监督，不是真值，需要人工抽检）。
+
+用法：
+    python -m scripts.crawl_dataset --list-categories
+    python -m scripts.crawl_dataset --categories kids_cn,pop_classic --per-category 400
+    python -m scripts.crawl_dataset --categories kids_cn --per-category 20      # 先小规模试跑
+    python -m scripts.crawl_dataset --resume                                    # 断点续爬（默认就是续爬）
+
+输出（默认 dataset/）：
+    raw/<类别>.jsonl   每行一个查询及其全部候选、分组、银标签
+    state.json         每个类别的待搜队列、各歌手已入队数量（支持断点续爬）
+
+注意：只存元数据（标题/歌手/专辑/时长/来源/标签），不存音频，也不存带签名的播放链接。
+每个音源有独立的最小请求间隔（默认 1 秒 + 随机抖动），请不要调得太激进，这些都是非官方接口。
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import inspect
+import json
+import random
+import re
+import sys
+import time
+from collections import Counter, defaultdict
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from music_mcp.sources import manager
+
+try:  # python -m scripts.crawl_dataset
+    from scripts.dataset_seeds import CATEGORIES
+except ImportError:  # python scripts/crawl_dataset.py
+    from dataset_seeds import CATEGORIES  # type: ignore
+
+SCHEMA_VERSION = 1
+
+# ---------------------------------------------------------------------------
+# 标题归一化
+# ---------------------------------------------------------------------------
+
+_BRACKETS = re.compile(r"[\(\[（【《<].*?[\)\]）】》>]")
+_ANNOTATION_CUT = re.compile(r"\s*[-—–]\s*(?=[\u4e00-\u9fff《「『])")  # 「怒放的生命-《北京青年》…」「xx (Live)-精彩音乐汇」
+
+
+def core_title(title: str) -> str:
+    """去掉 HTML、括号后缀、「-注释」后缀，得到歌曲本名（保留原大小写，用于展示和作为查询）。"""
+    t = re.sub(r"<[^>]+>", "", title or "")
+    t = _BRACKETS.sub(" ", t)
+    parts = _ANNOTATION_CUT.split(t, maxsplit=1)
+    t = parts[0] if parts and parts[0].strip() else t
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def title_key(title: str) -> str:
+    """去重用的键：小写，只保留汉字/字母/数字。"""
+    # 汉字、日文假名、韩文、字母、数字都保留（否则《アイドル》这类标题会归一化成空串）
+    return re.sub(r"[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afa-z0-9]", "", core_title(title).lower())
+
+
+def first_artist(artist: str) -> str:
+    a = re.sub(r"<[^>]+>", "", artist or "")
+    return re.split(r"[/、,&，]+", a)[0].strip().lower()
+
+
+# ---------------------------------------------------------------------------
+# 版本标记与噪声
+# ---------------------------------------------------------------------------
+
+MARKER_PATTERNS: Tuple[Tuple[str, str], ...] = (
+    ("live", r"live|现场|演唱会|音乐会"),
+    ("dj", r"dj|remix|混音|慢摇|舞曲版|电音"),
+    ("accompaniment", r"伴奏|消音|karaoke|卡拉ok|ktv"),
+    ("instrumental", r"纯音乐|器乐|instrumental|钢琴|吉他|二胡|古筝|琵琶|笛子|箫|小提琴|萨克斯|尤克里里|八音盒|演奏"),
+    ("cover", r"翻唱|cover|女声版|男声版|戏腔|改编"),
+    ("speed_pitch", r"加速|降调|升调|变速|0\.[89]x|1\.[25]x"),
+    ("dance", r"广场舞|吉特巴|恰恰|伦巴|慢三|慢四|拉丁"),
+    ("ai", r"ai生成|ai二创|ai翻唱"),
+    ("medley", r"串烧|合集|联唱|大全"),
+    ("clip", r"铃声|片段|高潮版|试听|前奏"),
+    ("radio", r"电台|主播|广播剧|朗诵|有声|播客|直播"),
+)
+_MARKER_RES = [(name, re.compile(pat, re.IGNORECASE)) for name, pat in MARKER_PATTERNS]
+
+# 搜索结果里这些条目不适合作为下一轮的查询
+_NOISE_RE = re.compile(r"[+|：:]|http|电台|主播|直播|伴奏|串烧|合集|dj|remix|铃声|广播剧|朗诵|教程|教学|翻唱|cover|片段|fm\b", re.IGNORECASE)
+
+
+def version_markers(title: str, album: str, artist: str, extra: Optional[dict] = None) -> List[str]:
+    tags = ""
+    if isinstance(extra, dict):
+        vt = extra.get("version_tags")
+        if isinstance(vt, list):
+            tags = " ".join(str(x) for x in vt)
+    text = f"{re.sub(r'<[^>]+>', '', title or '')} {album or ''} {re.sub(r'<[^>]+>', '', artist or '')} {tags}"
+    return sorted({name for name, rx in _MARKER_RES if rx.search(text)})
+
+
+def looks_noisy(title: str, artist: str = "") -> bool:
+    raw = re.sub(r"<[^>]+>", "", title or "")
+    core = core_title(title)
+    if not core or len(core) < 2 or len(core) > 40:
+        return True
+    if re.fullmatch(r"[\d\s.\-_]+", core):
+        return True
+    if _NOISE_RE.search(raw) or _NOISE_RE.search(artist or ""):
+        return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 银标签：跨音源时长一致 + 无版本标记 → 大概率是原版录音室版
+# ---------------------------------------------------------------------------
+
+DURATION_TOLERANCE = 6  # 秒
+
+
+def silver_for_group(members: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """members 是同一首歌的候选（含 source/duration/markers/i）。返回银标签（弱监督，非真值）。"""
+    clean = [m for m in members if not m["markers"]]
+    best: Optional[Dict[str, Any]] = None
+    best_support = 0
+    for m in clean:
+        if m["duration"] <= 0:
+            continue
+        agree = {
+            o["source"] for o in clean
+            if o is not m and o["source"] != m["source"] and o["duration"] > 0
+            and abs(o["duration"] - m["duration"]) <= DURATION_TOLERANCE
+        }
+        if len(agree) > best_support:
+            best, best_support = m, len(agree)
+    if best is None:
+        return {"best": None, "confidence": None, "support": 0, "clean_members": len(clean)}
+    return {
+        "best": best["i"],
+        "confidence": "high" if best_support >= 2 else "medium",
+        "support": best_support,
+        "clean_members": len(clean),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 记录构建与下一轮种子选择（纯函数，便于离线测试）
+# ---------------------------------------------------------------------------
+
+
+def _small_extra(extra: Any) -> Dict[str, Any]:
+    """只保留小体积的 extra（版本标签、酷狗权限等），并去掉任何形似链接的字段。"""
+    if not isinstance(extra, dict):
+        return {}
+    out = {k: v for k, v in extra.items() if not (isinstance(v, str) and v.startswith("http"))}
+    try:
+        return out if len(json.dumps(out, ensure_ascii=False)) <= 400 else {}
+    except (TypeError, ValueError):
+        return {}
+
+
+def candidate_dict(i: int, song: Any) -> Dict[str, Any]:
+    extra = _small_extra(getattr(song, "extra", None))
+    title = re.sub(r"<[^>]+>", "", song.title or "")
+    artist = re.sub(r"<[^>]+>", "", song.artist or "")
+    return {
+        "i": i,
+        "source": song.source,
+        "song_id": song.song_id,
+        "title": title,
+        "artist": artist,
+        "album": song.album or "",
+        "duration": int(song.duration or 0),
+        "extra": extra,
+        "key": title_key(title),
+        "markers": version_markers(title, song.album or "", artist, extra),
+    }
+
+
+def build_entry(
+    *, category: str, query: str, depth: int, parent: str,
+    per_source: Dict[str, Dict[str, Any]], songs: List[Any],
+) -> Dict[str, Any]:
+    cands = [candidate_dict(i, s) for i, s in enumerate(songs)]
+    by_key: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for c in cands:
+        if c["key"]:
+            by_key[c["key"]].append(c)
+    groups = []
+    for key, members in by_key.items():
+        groups.append({
+            "key": key,
+            "title": core_title(members[0]["title"]),
+            "members": [m["i"] for m in members],
+            "n_sources": len({m["source"] for m in members}),
+            "silver": silver_for_group(members),
+        })
+    groups.sort(key=lambda g: (-g["n_sources"], -len(g["members"])))
+    return {
+        "v": SCHEMA_VERSION,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "category": category,
+        "depth": depth,
+        "parent": parent,
+        "query": query,
+        "key": title_key(query),
+        "sources": per_source,
+        "candidates": cands,
+        "groups": groups,
+    }
+
+
+def pick_next_titles(
+    cands: List[Dict[str, Any]], qkey: str, seen: set, artist_counts: Dict[str, int],
+    k: int, per_artist_cap: int,
+) -> List[Tuple[str, str, str]]:
+    """从当前查询的候选里挑下一轮的查询：标题与当前查询不是同一首歌、不是噪声、没出现过、
+    且在 ≥2 个音源出现或出现 ≥2 次（过滤一次性的垃圾标题）。返回 [(歌名, key, 主要歌手)]。"""
+    stat: Dict[str, Dict[str, Any]] = {}
+    for c in cands:
+        key = c["key"]
+        if not key or key == qkey or key in seen or looks_noisy(c["title"], c["artist"]):
+            continue
+        s = stat.setdefault(key, {"sources": set(), "n": 0, "artists": Counter(), "title": core_title(c["title"])})
+        s["sources"].add(c["source"])
+        s["n"] += 1
+        s["artists"][first_artist(c["artist"])] += 1
+    ranked = sorted(stat.items(), key=lambda kv: (len(kv[1]["sources"]), kv[1]["n"]), reverse=True)
+    out: List[Tuple[str, str, str]] = []
+    used: Counter = Counter()
+    for key, s in ranked:
+        if len(s["sources"]) < 2 and s["n"] < 2:
+            continue
+        artist = s["artists"].most_common(1)[0][0] if s["artists"] else ""
+        if artist and artist_counts.get(artist, 0) + used[artist] >= per_artist_cap:
+            continue
+        out.append((s["title"], key, artist))
+        used[artist] += 1
+        if len(out) >= k:
+            break
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 搜索（带按音源限速）
+# ---------------------------------------------------------------------------
+
+
+class Throttle:
+    """每个音源一个最小请求间隔（含随机抖动），不同音源之间并行。"""
+
+    def __init__(self, min_interval: float, jitter: float = 0.4) -> None:
+        self.min_interval = min_interval
+        self.jitter = jitter
+        self._next: Dict[str, float] = {}
+        self._lock = asyncio.Lock()
+
+    async def wait(self, name: str) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            start = max(now, self._next.get(name, 0.0))
+            self._next[name] = start + self.min_interval + random.uniform(0, self.jitter) * (1 if self.min_interval else 0)
+        delay = start - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+
+async def _search_source(name: str, query: str, limit: int, throttle: Throttle, timeout: float):
+    src = manager.sources[name]
+    await throttle.wait(name)
+    t0 = time.monotonic()
+    try:
+        kwargs: Dict[str, Any] = {"limit": limit}
+        if "include_restricted" in inspect.signature(src.search).parameters:
+            kwargs["include_restricted"] = True  # 酷狗：保留付费曲，记录 Privilege 字段
+        songs = await asyncio.wait_for(src.search(query, **kwargs), timeout=timeout)
+        return name, list(songs), {"n": len(songs), "ms": int((time.monotonic() - t0) * 1000), "error": None}
+    except Exception as exc:  # 音源失败也要记录，缺失的候选往往就是它造成的
+        return name, [], {"n": 0, "ms": int((time.monotonic() - t0) * 1000), "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+async def search_all(query: str, limit: int, throttle: Throttle, timeout: float = 15.0):
+    results = await asyncio.gather(*(_search_source(n, query, limit, throttle, timeout) for n in manager.names))
+    songs: List[Any] = []
+    per_source: Dict[str, Dict[str, Any]] = {}
+    for name, ss, meta in results:
+        songs.extend(ss)
+        per_source[name] = meta
+    return songs, per_source
+
+
+# ---------------------------------------------------------------------------
+# 采集主循环（支持断点续爬）
+# ---------------------------------------------------------------------------
+
+
+class AllSourcesFailed(RuntimeError):
+    pass
+
+
+def load_state(path: Path) -> Dict[str, Any]:
+    if path.exists():
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+    return {"cats": {}, "seen": []}
+
+
+def save_state(path: Path, state: Dict[str, Any]) -> None:
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    tmp.replace(path)  # 原子替换，中途中断不会损坏状态
+
+
+def scan_existing(raw_dir: Path) -> Tuple[set, Dict[str, int]]:
+    """从已有 JSONL 重建已搜过的标题和每类条数（状态文件丢失时也不会重复采集）。"""
+    seen: set = set()
+    counts: Dict[str, int] = defaultdict(int)
+    for f in raw_dir.glob("*.jsonl"):
+        for line in f.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            seen.add(rec.get("key", ""))
+            counts[rec.get("category", f.stem)] += 1
+    return seen, counts
+
+
+async def crawl_category(cat: str, args: argparse.Namespace, state: Dict[str, Any], throttle: Throttle,
+                         raw_dir: Path, state_path: Path, seen: set, counts: Dict[str, int]) -> None:
+    seeds = list(CATEGORIES[cat]["seeds"])  # type: ignore[arg-type]
+    cs = state["cats"].setdefault(cat, {"frontier": None, "artists": {}})
+    if cs["frontier"] is None:
+        cs["frontier"] = []
+        for s in seeds:
+            k = title_key(s)
+            if k and k not in seen:
+                seen.add(k)
+                cs["frontier"].append([s, 0, ""])
+    out_path = raw_dir / f"{cat}.jsonl"
+    fails = 0
+    while cs["frontier"] and counts[cat] < args.per_category:
+        title, depth, parent = cs["frontier"].pop(0)
+        songs, per_source = await search_all(title, args.limit, throttle, args.timeout)
+        if all(m["error"] for m in per_source.values()):
+            fails += 1
+            cs["frontier"].insert(0, [title, depth, parent])  # 放回队首，别丢种子
+            if fails >= args.max_consecutive_failures:
+                save_state(state_path, state)
+                raise AllSourcesFailed(f"连续 {fails} 次所有音源都失败（网络或限流？），已保存进度，稍后用同样的命令续爬")
+            continue
+        fails = 0
+        entry = build_entry(category=cat, query=title, depth=depth, parent=parent, per_source=per_source, songs=songs)
+        with out_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        counts[cat] += 1
+
+        added = 0
+        if depth < args.max_depth:
+            for t, k, artist in pick_next_titles(entry["candidates"], entry["key"], seen, cs["artists"],
+                                                 args.expand, args.per_artist_cap):
+                seen.add(k)
+                cs["frontier"].append([t, depth + 1, title])
+                cs["artists"][artist] = cs["artists"].get(artist, 0) + 1
+                added += 1
+        if not args.quiet:
+            print(f"[{cat}] {counts[cat]}/{args.per_category} depth={depth} 「{title}」→ "
+                  f"{len(entry['candidates'])} 候选 / {len(entry['groups'])} 组，新增待搜 {added}，队列 {len(cs['frontier'])}")
+        if counts[cat] % args.save_every == 0:
+            save_state(state_path, state)
+    save_state(state_path, state)
+    if not cs["frontier"] and counts[cat] < args.per_category:
+        print(f"[{cat}] 队列已空，仅采集 {counts[cat]}/{args.per_category} 条（种子不足或扩展被过滤规则限制）")
+
+
+async def run(args: argparse.Namespace) -> Dict[str, int]:
+    out = Path(args.out)
+    raw_dir = out / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    state_path = out / "state.json"
+    state = load_state(state_path)
+    seen, counts = scan_existing(raw_dir)
+    seen |= set(state.get("seen", []))
+    throttle = Throttle(args.min_interval)
+    cats = args.categories or list(CATEGORIES)
+    try:
+        for cat in cats:
+            await crawl_category(cat, args, state, throttle, raw_dir, state_path, seen, counts)
+    finally:
+        state["seen"] = sorted(seen)
+        save_state(state_path, state)
+    return dict(counts)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(description="按类别种子雪球式采集音乐搜索候选，为排序模型准备数据")
+    p.add_argument("--categories", type=lambda s: [x for x in s.split(",") if x], default=None, help="逗号分隔；默认全部")
+    p.add_argument("--per-category", type=int, default=400, help="每类目标条数（一条 = 一个歌名查询及其全部候选），默认 400")
+    p.add_argument("--limit", type=int, default=20, help="每个音源每次请求的条数，默认 20")
+    p.add_argument("--max-depth", type=int, default=6, help="雪球最大层数，默认 6")
+    p.add_argument("--expand", type=int, default=6, help="每个查询最多扩展出几个新查询，默认 6")
+    p.add_argument("--per-artist-cap", type=int, default=12, help="每个歌手每类最多入队几首，防止被大歌手占满，默认 12")
+    p.add_argument("--min-interval", type=float, default=1.0, help="每个音源的最小请求间隔（秒），默认 1.0")
+    p.add_argument("--timeout", type=float, default=15.0, help="单次搜索超时（秒）")
+    p.add_argument("--max-consecutive-failures", type=int, default=5, help="连续全部音源失败多少次就中止，默认 5")
+    p.add_argument("--save-every", type=int, default=10, help="每多少条保存一次状态")
+    p.add_argument("--out", default="dataset", help="输出目录，默认 dataset/")
+    p.add_argument("--list-categories", action="store_true", help="列出类别和种子数后退出")
+    p.add_argument("--quiet", action="store_true")
+    return p
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.list_categories:
+        for cat, c in CATEGORIES.items():
+            print(f"{cat:<18} {len(c['seeds']):>3} 首种子  {c['name']}")  # type: ignore[arg-type]
+        return 0
+    unknown = [c for c in (args.categories or []) if c not in CATEGORIES]
+    if unknown:
+        print(f"未知类别: {unknown}；可用类别见 --list-categories", file=sys.stderr)
+        return 2
+    try:
+        counts = asyncio.run(run(args))
+    except KeyboardInterrupt:
+        print("\n已中断，进度已保存；用同样的命令可续爬")
+        return 130
+    except AllSourcesFailed as exc:
+        print(f"\n{exc}", file=sys.stderr)
+        return 1
+    print("完成：" + "，".join(f"{k}={v}" for k, v in counts.items()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
