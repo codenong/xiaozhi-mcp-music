@@ -101,12 +101,12 @@ def test_pick_next_titles_rules():
         _cand("kuwo", "晴天"), _cand("netease", "晴天 (Live)"),                    # 与查询同一首歌 → 排除
         _cand("kuwo", "星晴"), _cand("netease", "星晴"),                           # 两个音源 → 入选
         _cand("kuwo", "花海"),                                                    # 只出现一次 → 排除
-        _cand("kuwo", "稻香"), _cand("kuwo", "稻香 (Live)"),                       # 同源出现 2 次 → 入选
+        _cand("kuwo", "稻香"), _cand("kuwo", "稻香 (Live)"),                       # 仅同源出现 → 排除（防止单源模糊匹配漂移）
         _cand("netease", "某电台节目", "艾玛电台主播"), _cand("kuwo", "某电台节目", "艾玛电台主播"),   # 噪声 → 排除
         _cand("kuwo", "已搜过"), _cand("netease", "已搜过"),                       # 已出现过 → 排除
     ]
     out = crawl.pick_next_titles(cands, crawl.title_key("晴天"), {crawl.title_key("已搜过")}, {}, k=10, per_artist_cap=12)
-    assert [t for t, _, _ in out] == ["星晴", "稻香"]
+    assert [t for t, _, _ in out] == ["星晴"]
 
 
 def test_pick_next_titles_artist_cap_and_k():
@@ -475,3 +475,31 @@ def test_rebuild_frontier_respects_script_gate_and_weak(tmp_path, monkeypatch):
     seen, _ = crawl.scan_existing(tmp_path / "raw")
     fr = crawl.rebuild_frontier(tmp_path / "raw" / "t.jsonl", "t", seen, {}, args)
     assert fr == []                                                      # Centerfield 文字不符，不会被重新排进队列
+
+
+def test_script_matches_blocks_kana_in_cjk():
+    assert crawl.script_matches("紅蓮の弓矢", ("cjk",)) is False
+    assert crawl.script_matches("富士山下", ("cjk",)) is True
+    assert crawl.script_matches("紅蓮の弓矢", ("cjk", "kana", "latin")) is True
+
+
+def test_dynamic_category_routing_captures_story_and_jp():
+    discovered = {}
+    cands = [
+        {"source": "kuwo", "title": "紅蓮の弓矢", "artist": "Linked Horizon", "album": "", "key": "紅蓮の弓矢"},
+        {"source": "netease", "title": "紅蓮の弓矢", "artist": "Linked Horizon", "album": "", "key": "紅蓮の弓矢"},
+        {"source": "kuwo", "title": "睡前故事", "artist": "喜马拉雅", "album": "儿童故事", "key": "睡前故事"},
+        {"source": "netease", "title": "睡前故事", "artist": "喜马拉雅", "album": "儿童故事", "key": "睡前故事"},
+    ]
+    out = crawl.pick_next_titles(cands, "q", set(), {}, k=10, per_artist_cap=12, allowed_scripts=("cjk",), discovered=discovered)
+    assert out == []
+    assert "jp_anime" in discovered and "story_audiobook" in discovered
+
+
+def test_paid_track_acts_as_duration_anchor_for_free_silver():
+    ms = [
+        {"i": 0, "source": "kuwo", "duration": 239, "markers": [], "extra": {}},
+        {"i": 1, "source": "qq", "duration": 239, "markers": [], "extra": {"payplay": 1}},
+    ]
+    sv = crawl.silver_for_group(ms)
+    assert sv["best"] == 0 and sv["confidence"] == "medium" and sv["support"] == 1

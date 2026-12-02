@@ -39,12 +39,33 @@ VERSION_TAG_MARKERS: Dict[str, str] = {
 }
 
 
+_NOISY_MIGU_TAG_PREFIXES = ("每日播放", "每周新增", "累积", "竞品", "测试", "运营推荐")
+_NOISY_MIGU_TAGS = {"抖音", "快手", "KTV金曲"}
+
+
 def _version_tags(item: Dict[str, Any]) -> List[str]:
     tags = item.get("tags") or []
     if not isinstance(tags, list):
         return []
     found = {VERSION_TAG_MARKERS[t] for t in tags if isinstance(t, str) and t in VERSION_TAG_MARKERS}
     return sorted(found)
+
+
+def _genre_tags(item: Dict[str, Any]) -> List[str]:
+    tags = item.get("tags") or []
+    if not isinstance(tags, list):
+        return []
+    out: List[str] = []
+    for t in tags:
+        if not isinstance(t, str):
+            continue
+        t = t.strip()
+        if not t or t in VERSION_TAG_MARKERS or t in _NOISY_MIGU_TAGS:
+            continue
+        if any(t.startswith(p) for p in _NOISY_MIGU_TAG_PREFIXES):
+            continue
+        out.append(t)
+    return out[:12]
 
 
 class MiguSource(MusicSource):
@@ -120,7 +141,7 @@ class MiguSource(MusicSource):
                     artist=singer,
                     album=album,
                     cover_url=cover,
-                    extra={"content_id": content_id, "copyright_id": cid, "version_tags": _version_tags(item)},
+                    extra={"content_id": content_id, "copyright_id": cid, "version_tags": _version_tags(item), "genre_tags": _genre_tags(item)},
                 )
             )
         return songs

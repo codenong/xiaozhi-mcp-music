@@ -70,8 +70,7 @@ def title_key(title: str) -> str:
     return re.sub(r"[^\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7afa-z0-9]", "", core_title(title).lower())
 
 
-def script_of(text: str) -> str:
-    """标题的主要文字：cjk（汉字）/ kana（假名）/ hangul（韩文）/ latin（字母）/ other。"""
+def script_counts(text: str) -> Counter:
     counts: Counter = Counter()
     for ch in text or "":
         o = ord(ch)
@@ -83,7 +82,30 @@ def script_of(text: str) -> str:
             counts["hangul"] += 1
         elif ch.isascii() and ch.isalpha():
             counts["latin"] += 1
+    return counts
+
+
+def script_of(text: str) -> str:
+    """标题的主要文字：cjk（汉字）/ kana（假名）/ hangul（韩文）/ latin（字母）/ other。"""
+    counts = script_counts(text)
     return counts.most_common(1)[0][0] if counts else "other"
+
+
+def script_matches(text: str, allowed_scripts: Optional[Tuple[str, ...]]) -> bool:
+    """校验文本是否符合类别允许的文字；cjk 类禁止夹带日文假名或韩文。"""
+    if not allowed_scripts:
+        return True
+    counts = script_counts(text)
+    if not counts:
+        return "other" in allowed_scripts
+    dom = counts.most_common(1)[0][0]
+    if dom not in allowed_scripts:
+        return False
+    if "kana" in counts and "kana" not in allowed_scripts:
+        return False
+    if "hangul" in counts and "hangul" not in allowed_scripts:
+        return False
+    return True
 
 
 def first_artist(artist: str) -> str:
@@ -112,6 +134,31 @@ _MARKER_RES = [(name, re.compile(pat, re.IGNORECASE)) for name, pat in MARKER_PA
 
 # 搜索结果里这些条目不适合作为下一轮的查询
 _NOISE_RE = re.compile(r"[+|：:]|http|电台|主播|直播|伴奏|串烧|合集|dj|remix|铃声|广播剧|朗诵|教程|教学|翻唱|cover|片段|fm\b", re.IGNORECASE)
+_STORY_RE = re.compile(r"喜马拉雅|蜻蜓fm|有声书|睡前故事|哄睡|评书|相声|故事会|儿童故事", re.IGNORECASE)
+
+
+def infer_dynamic_category(title: str, artist: str = "", album: str = "", extra: Optional[dict] = None) -> Optional[str]:
+    """根据标题/歌手/专辑/标签推断跨类归属，用于动态路由而不丢弃有效条目。"""
+    tags = ""
+    if isinstance(extra, dict):
+        gt = extra.get("genre_tags")
+        if isinstance(gt, list):
+            tags = " ".join(str(x) for x in gt)
+    blob = f"{title} {artist} {album} {tags}"
+    if _STORY_RE.search(blob):
+        return "story_audiobook"
+    counts = script_counts(title)
+    if counts.get("kana"):
+        return "jp_anime"
+    if counts.get("hangul"):
+        return "kpop"
+    if counts and counts.most_common(1)[0][0] == "latin":
+        return "en_pop"
+    if "粤语" in tags:
+        return "cantonese"
+    if "儿歌" in tags or "童谣" in tags:
+        return "kids_cn"
+    return None
 
 
 def version_markers(title: str, album: str, artist: str, extra: Optional[dict] = None) -> List[str]:
@@ -143,12 +190,21 @@ def looks_noisy(title: str, artist: str = "") -> bool:
 DURATION_TOLERANCE = 6  # 秒
 
 
+def _is_restricted(m: Dict[str, Any]) -> bool:
+    ex = m.get("extra") or {}
+    return ex.get("privilege") == 10 or ex.get("payplay") == 1
+
+
 def silver_for_group(members: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """members 是同一首歌的候选（含 source/duration/markers/i）。返回银标签（弱监督，非真值）。"""
+    """members 是同一首歌的候选（含 source/duration/markers/i）。返回银标签（弱监督，非真值）。
+
+    付费原版（privilege=10 / payplay=1）虽然不可直接免费播放，但其秒级时长准确，可作为锚点参与一致度支持。
+    """
     clean = [m for m in members if not m["markers"]]
+    free_clean = [m for m in clean if not _is_restricted(m)] or clean
     best: Optional[Dict[str, Any]] = None
     best_support = 0
-    for m in clean:
+    for m in free_clean:
         if m["duration"] <= 0:
             continue
         agree = {
@@ -268,25 +324,45 @@ def build_entry(
 def pick_next_titles(
     cands: List[Dict[str, Any]], qkey: str, seen: set, artist_counts: Dict[str, int],
     k: int, per_artist_cap: int, allowed_scripts: Optional[Tuple[str, ...]] = None,
+    discovered: Optional[Dict[str, List[str]]] = None,
 ) -> List[Tuple[str, str, str]]:
     """从当前查询的候选里挑下一轮的查询：标题与当前查询不是同一首歌、不是噪声、没出现过、文字属于本类别，
-    且在 ≥2 个音源出现或出现 ≥2 次（过滤一次性的垃圾标题）。返回 [(歌名, key, 主要歌手)]。"""
+    且在 ≥2 个音源出现（防止单源模糊匹配带偏雪球）。越界但跨源稳定的条目可写入 discovered 动态分类池。"""
     stat: Dict[str, Dict[str, Any]] = {}
+    routed_stat: Dict[str, Dict[str, Any]] = {}
     for c in cands:
         key = c["key"]
-        if not key or key == qkey or key in seen or looks_noisy(c["title"], c["artist"]):
+        if not key or key == qkey or key in seen:
             continue
-        if allowed_scripts and script_of(core_title(c["title"])) not in allowed_scripts:
-            continue  # 防漂移：不属于本类别文字的标题不进入雪球（仍会作为候选被记录）
-        s = stat.setdefault(key, {"sources": set(), "n": 0, "artists": Counter(), "title": core_title(c["title"])})
+        core = core_title(c["title"])
+        dyn_cat = infer_dynamic_category(core, c.get("artist", ""), c.get("album", ""), c.get("extra"))
+        if _STORY_RE.search(f"{c.get('title', '')} {c.get('artist', '')} {c.get('album', '')}"):
+            if discovered is not None and dyn_cat:
+                rs = routed_stat.setdefault(key, {"sources": set(), "title": core, "cat": dyn_cat})
+                rs["sources"].add(c["source"])
+            continue
+        if looks_noisy(c["title"], c["artist"]):
+            continue
+        if allowed_scripts and not script_matches(core, allowed_scripts):
+            if discovered is not None and dyn_cat:
+                rs = routed_stat.setdefault(key, {"sources": set(), "title": core, "cat": dyn_cat})
+                rs["sources"].add(c["source"])
+            continue  # 防漂移：不属于本类别文字的标题不进入本类雪球（仍会作为候选被记录）
+        s = stat.setdefault(key, {"sources": set(), "n": 0, "artists": Counter(), "title": core})
         s["sources"].add(c["source"])
         s["n"] += 1
         s["artists"][first_artist(c["artist"])] += 1
+    if discovered is not None:
+        for rs in routed_stat.values():
+            if len(rs["sources"]) >= 2:
+                bucket = discovered.setdefault(rs["cat"], [])
+                if rs["title"] and rs["title"] not in bucket and len(bucket) < 200:
+                    bucket.append(rs["title"])
     ranked = sorted(stat.items(), key=lambda kv: (len(kv[1]["sources"]), kv[1]["n"]), reverse=True)
     out: List[Tuple[str, str, str]] = []
     used: Counter = Counter()
     for key, s in ranked:
-        if len(s["sources"]) < 2 and s["n"] < 2:
+        if len(s["sources"]) < 2:
             continue
         artist = s["artists"].most_common(1)[0][0] if s["artists"] else ""
         if artist and artist_counts.get(artist, 0) + used[artist] >= per_artist_cap:
@@ -444,8 +520,12 @@ async def crawl_category(cat: str, args: argparse.Namespace, state: Dict[str, An
         cs["frontier"] += rebuild_frontier(raw_dir / f"{cat}.jsonl", cat, seen, cs["artists"], args)
     out_path = raw_dir / f"{cat}.jsonl"
     fails = 0
+    allowed = CATEGORIES[cat].get("scripts")  # type: ignore[assignment]
+    discovered = state.setdefault("discovered", {})
     while cs["frontier"] and counts[cat] < args.per_category:
         title, depth, parent = cs["frontier"].pop(0)
+        if depth > 0 and allowed and not script_matches(title, allowed):
+            continue
         songs, per_source = await search_all(title, args.limit, throttle, args.timeout)
         if all(m["error"] for m in per_source.values()):
             fails += 1
@@ -466,7 +546,7 @@ async def crawl_category(cat: str, args: argparse.Namespace, state: Dict[str, An
         if depth < args.max_depth and not entry["weak"]:
             allowed = CATEGORIES[cat].get("scripts")  # type: ignore[assignment]
             for t, k, artist in pick_next_titles(entry["candidates"], entry["key"], seen, cs["artists"],
-                                                 args.expand, args.per_artist_cap, allowed):
+                                                 args.expand, args.per_artist_cap, allowed, discovered):
                 seen.add(k)
                 cs["frontier"].append([t, depth + 1, title])
                 cs["artists"][artist] = cs["artists"].get(artist, 0) + 1

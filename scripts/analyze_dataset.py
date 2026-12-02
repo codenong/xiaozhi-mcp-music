@@ -21,10 +21,10 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 try:
-    from scripts.crawl_dataset import first_artist, group_candidates, script_of
+    from scripts.crawl_dataset import first_artist, group_candidates, script_matches, script_of
     from scripts.dataset_seeds import CATEGORIES
 except ImportError:  # python scripts/analyze_dataset.py
-    from crawl_dataset import first_artist, group_candidates, script_of  # type: ignore
+    from crawl_dataset import first_artist, group_candidates, script_matches, script_of  # type: ignore
     from dataset_seeds import CATEGORIES  # type: ignore
 
 OVERSIZED_GROUP = 12   # 同名歌曲成员数超过它，多半是重名的不同歌/大量翻唱，银标签不可信
@@ -63,8 +63,7 @@ def analyze(records: List[Dict[str, Any]], category: str = "") -> Dict[str, Any]
     depth = Counter(r.get("depth", 0) for r in records)
     off_script = []
     for r in records:
-        sc = r.get("script") or script_of(r["query"])
-        if allowed and sc not in allowed:
+        if allowed and not script_matches(r["query"], allowed):
             off_script.append(r)
 
     src_stats: Dict[str, Dict[str, float]] = {}
@@ -79,7 +78,8 @@ def analyze(records: List[Dict[str, Any]], category: str = "") -> Dict[str, Any]
             st = src_stats.get(c["source"])
             if st is not None:
                 st["cands"] += 1
-                if (c.get("extra") or {}).get("privilege") == 10:
+                ex = c.get("extra") or {}
+                if ex.get("privilege") == 10 or ex.get("payplay") == 1:
                     st["restricted"] += 1
 
     sizes = Counter()
