@@ -25,12 +25,17 @@ async def main() -> None:
     songs = await src.search(query, limit=n, include_restricted=True)
     print(f"搜索「{query}」得到 {len(songs)} 首（原始 {len(raw_items)} 条）")
 
-    if show_raw and raw_items:
-        print("\n== 第1条顶层字段 ==")
-        print(", ".join(raw_items[0].keys()))
-        print("\n== 第1条原始 JSON ==")
-        print(json.dumps(raw_items[0], ensure_ascii=False, indent=2)[:4000])
-        print()
+    if show_raw:
+        if raw_items:
+            print("\n== 第1条顶层字段 ==")
+            print(", ".join(raw_items[0].keys()))
+            print("\n== 第1条原始 JSON ==")
+            print(json.dumps(raw_items[0], ensure_ascii=False, indent=2)[:4000])
+            print()
+        elif src.last_raw_response:
+            print("\n== 接口原始返回（调试） ==")
+            print(json.dumps(src.last_raw_response, ensure_ascii=False, indent=2)[:1500])
+            print()
 
     for i, s in enumerate(songs, 1):
         dur = f"{s.duration // 60}:{s.duration % 60:02d}" if s.duration else "--:--"

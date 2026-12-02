@@ -1,13 +1,15 @@
 """QQ 音乐音源。
 
-搜索与取链走 QQ 音乐桌面端统一网关 u.y.qq.com/cgi-bin/musicu.fcg：
-- 搜索返回 songmid、标题、歌手、专辑、秒级时长（interval）及 pay.payplay 付费标记；
-- 默认过滤 payplay=1 的 VIP 曲目（传入 include_restricted=True 可保留，供数据集采集与探测脚本使用）。
+搜索优先走 QQ 音乐桌面端统一网关 u.y.qq.com/cgi-bin/musicu.fcg（DoSearchForQQMusicDesktop），
+若返回空则自动回退到 c.y.qq.com/soso/fcgi-bin/client_search_cp。
+默认过滤 payplay=1 的 VIP 曲目（传入 include_restricted=True 可保留，供数据集采集与探测脚本使用）。
 """
 
 from __future__ import annotations
 
 import logging
+import random
+import time
 from typing import Any, Dict, List
 
 import httpx
@@ -21,11 +23,16 @@ from .base import MusicSource, SourceError
 logger = logging.getLogger("music_mcp.sources.qq")
 
 
+def _gen_search_id() -> str:
+    return str(random.randint(10**16, 9 * 10**16))
+
+
 class QQSource(MusicSource):
     name = "qq"
     display_name = "QQ音乐"
 
     API_URL = "https://u.y.qq.com/cgi-bin/musicu.fcg"
+    FALLBACK_SEARCH_URL = "https://c.y.qq.com/soso/fcgi-bin/client_search_cp"
     DEFAULT_SIP = "https://ws.stream.qqmusic.qq.com/"
 
     def __init__(self) -> None:
@@ -40,32 +47,76 @@ class QQSource(MusicSource):
                 "Accept": "application/json, text/plain, */*",
             },
         )
+        self.last_raw_response: Dict[str, Any] = {}
 
     async def raw_search(self, query: str, limit: int = 10) -> List[Dict[str, Any]]:
+        n = max(1, min(limit, 50))
         payload = {
-            "comm": {"ct": 24, "cv": 0},
+            "comm": {
+                "ct": 24,
+                "cv": 4747474,
+                "format": "json",
+                "inCharset": "utf-8",
+                "outCharset": "utf-8",
+                "platform": "yqq.json",
+                "needNewCode": 1,
+                "uin": 0,
+            },
             "req_0": {
                 "method": "DoSearchForQQMusicDesktop",
                 "module": "music.search.SearchCgiService",
                 "param": {
-                    "query": query,
-                    "num_per_page": max(1, min(limit, 50)),
-                    "page_num": 1,
+                    "remoteplace": "txt.mqq.all",
+                    "searchid": _gen_search_id(),
                     "search_type": 0,
+                    "query": query,
+                    "page_num": 1,
+                    "num_per_page": n,
+                    "grp": 1,
                 },
             },
         }
+        ts = int(time.time() * 1000)
         try:
-            resp = await self._client.post(self.API_URL, json=payload)
+            resp = await self._client.post(
+                f"{self.API_URL}?_webcgikey=DoSearchForQQMusicDesktop&_={ts}",
+                json=payload,
+            )
             resp.raise_for_status()
             data = resp.json()
+            self.last_raw_response = data if isinstance(data, dict) else {}
         except Exception as exc:
             raise SourceError(f"QQ音乐搜索失败: {exc}") from exc
 
         req0 = (data or {}).get("req_0") or {}
         if req0.get("code") not in (0, None):
             raise SourceError(f"QQ音乐搜索返回异常 code={req0.get('code')}")
-        return ((((req0.get("data") or {}).get("body") or {}).get("song") or {}).get("list")) or []
+        items = ((((req0.get("data") or {}).get("body") or {}).get("song") or {}).get("list")) or []
+        if items:
+            return items
+
+        # 若 musicu.fcg 返回空列表，自动回退 client_search_cp
+        try:
+            fb = await self._client.get(
+                self.FALLBACK_SEARCH_URL,
+                params={
+                    "w": query,
+                    "p": "1",
+                    "n": str(n),
+                    "cr": "1",
+                    "new_json": "1",
+                    "format": "json",
+                    "inCharset": "utf8",
+                    "outCharset": "utf-8",
+                },
+            )
+            fb.raise_for_status()
+            fb_data = fb.json()
+            if isinstance(fb_data, dict):
+                self.last_raw_response = fb_data
+            return (((fb_data or {}).get("data") or {}).get("song") or {}).get("list") or []
+        except Exception:
+            return items
 
     async def search(self, query: str, limit: int = 10, include_restricted: bool = False) -> List[Song]:
         items = await self.raw_search(query, limit=limit)
@@ -75,7 +126,7 @@ class QQSource(MusicSource):
             if not isinstance(item, dict):
                 continue
             mid = str(item.get("mid", "") or item.get("songmid", "") or "").strip()
-            raw_title = clean_text(str(item.get("title", "") or item.get("name", "") or "").strip())
+            raw_title = clean_text(str(item.get("title", "") or item.get("name", "") or item.get("songname", "") or "").strip())
             subtitle = clean_text(str(item.get("subtitle", "") or "").strip())
             if subtitle and subtitle.lower() not in raw_title.lower():
                 title = f"{raw_title} ({subtitle})" if raw_title else ""
@@ -101,8 +152,8 @@ class QQSource(MusicSource):
             artist = artist or "未知歌手"
 
             album_info = item.get("album") if isinstance(item.get("album"), dict) else {}
-            album = clean_text(str(album_info.get("name", "") or "").strip())
-            album_mid = str(album_info.get("mid", "") or "").strip()
+            album = clean_text(str(album_info.get("name", "") or item.get("albumname", "") or "").strip())
+            album_mid = str(album_info.get("mid", "") or item.get("albummid", "") or "").strip()
             cover_url = f"https://y.gtimg.cn/music/photo_new/T002R300x300M000{album_mid}.jpg" if album_mid else ""
 
             try:
@@ -135,7 +186,7 @@ class QQSource(MusicSource):
 
     async def get_play_url(self, song: Song) -> PlayResult:
         payload = {
-            "comm": {"uin": "0", "format": "json", "ct": 24, "cv": 0},
+            "comm": {"uin": "0", "format": "json", "ct": 24, "cv": 4747474},
             "req_0": {
                 "module": "vkey.GetVkeyServer",
                 "method": "CgiGetVkey",
