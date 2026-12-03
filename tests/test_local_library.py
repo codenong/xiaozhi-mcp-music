@@ -142,3 +142,26 @@ def test_ingest_skips_when_source_or_source_id_missing():
             res = await client.ingest_song(bad_song, "https://example.com/a.mp3")
             assert res is None
     asyncio.run(_run())
+
+
+def test_verify_url_rejects_preview_clip_by_duration_and_format():
+    # 4:53 (293s) MP3 只有 721,023 bytes (~19.7 kbps) -> 应判定为试听片段并跳过
+    url_mp3 = "http://m802.music.126.net/test/clip.mp3"
+    async def _run():
+        with (
+            patch.object(mcp_app.proxy, "verify_url", AsyncMock(return_value=True)),
+            patch.object(mcp_app, "_fetch_total_bytes", return_value=721023),
+        ):
+            assert await mcp_app._verify_url(url_mp3, duration=293) is False
+        with (
+            patch.object(mcp_app.proxy, "verify_url", AsyncMock(return_value=True)),
+            patch.object(mcp_app, "_fetch_total_bytes", return_value=4688000),
+        ):
+            assert await mcp_app._verify_url(url_mp3, duration=293) is True
+        # m4a (AAC) 允许更低码率阈值 (32kbps)
+        with (
+            patch.object(mcp_app.proxy, "verify_url", AsyncMock(return_value=True)),
+            patch.object(mcp_app, "_fetch_total_bytes", return_value=1400000),
+        ):
+            assert await mcp_app._verify_url("http://aqqmusic.tc.qq.com/C400abc.m4a?vkey=1", duration=240) is True
+    asyncio.run(_run())

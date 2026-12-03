@@ -70,8 +70,23 @@ def _fetch_total_bytes(url: str) -> Optional[int]:
     return None
 
 
-async def _verify_url(url: str) -> bool:
-    """快速验证播放地址可用（Range 0-1），并过滤小于 400 KB 的提示音/试听文件。"""
+def _min_expected_bytes(url: str, duration: int = 0) -> int:
+    """根据音频格式后缀和歌曲时长推算完整音频的最低合理字节数，拦截 >400KB 的试听片段。"""
+    if not duration or duration <= 0:
+        return MIN_AUDIO_BYTES
+    path = url.split("?", 1)[0].lower()
+    if path.endswith((".m4a", ".aac", ".mp4", ".ogg", ".opus")):
+        min_kbps = 32  # AAC/OGG 低码率一般 >= 48kbps，32kbps 留足余量
+    elif path.endswith(".mp3"):
+        min_kbps = 56  # MP3 常见 128~320kbps，56kbps 可拦截 45s~60s 试听片段而不误杀 64kbps 完整曲
+    else:
+        min_kbps = 48
+    expected = int(duration * min_kbps * 1000 / 8)
+    return max(MIN_AUDIO_BYTES, expected)
+
+
+async def _verify_url(url: str, duration: int = 0) -> bool:
+    """快速验证播放地址可用（Range 0-1），并结合时长反推文件大小过滤试听片段。"""
     try:
         ok = await asyncio.wait_for(proxy.verify_url(url), timeout=4.0)
         if not ok:
@@ -84,8 +99,17 @@ async def _verify_url(url: str) -> bool:
         except Exception:
             # 大小探测超时等网络问题时放行，避免卡住整个 MCP 响应
             return True
-        if total_bytes is not None and 0 < total_bytes < MIN_AUDIO_BYTES:
-            logger.info("跳过疑似提示音/试听小文件 (%d bytes < %d): %s", total_bytes, MIN_AUDIO_BYTES, url)
+        min_bytes = _min_expected_bytes(url, duration)
+        if total_bytes is not None and 0 < total_bytes < min_bytes:
+            kbps = (total_bytes * 8 / duration / 1000) if duration and duration > 0 else 0.0
+            logger.info(
+                "跳过疑似试听/残缺文件 (%d bytes, %.1f kbps < 预期最低 %d bytes, 时长=%ds): %s",
+                total_bytes,
+                kbps,
+                min_bytes,
+                duration,
+                url,
+            )
             return False
         if total_bytes is not None:
             if len(_VERIFIED_URL_BYTES) > 256:
@@ -659,11 +683,11 @@ async def _play_song(args: dict) -> dict:
             if not play.url:
                 logger.info("[play_song] ✘ 跳过 #%d/%d：未解析到播放地址 | %s", rank, len(tries), _fmt_song(song))
                 continue
-            if verify and not await _verify_url(play.url):
+            if verify and not await _verify_url(play.url, duration=song.duration or 0):
                 if from_cache and song.song_id:
                     await asyncio.to_thread(cache_store.invalidate_play_url, song.source, song.song_id)
                     play, _ = await _cached_resolve(song, force_refresh=True)
-                    if not play.url or not await _verify_url(play.url):
+                    if not play.url or not await _verify_url(play.url, duration=song.duration or 0):
                         last_error = f"「{song.title}」无完整可播放直链（可能已下架、VIP限制或仅返回客户端提示音）"
                         logger.info("[play_song] ✘ 跳过 #%d/%d：直链验证失败(缓存已刷新) | %s", rank, len(tries), _fmt_song(song))
                         continue
@@ -742,7 +766,7 @@ async def _play_song(args: dict) -> dict:
                     break
                 try:
                     play, _ = await _cached_resolve(song)
-                    if not play.url or not await _verify_url(play.url):
+                    if not play.url or not await _verify_url(play.url, duration=song.duration or 0):
                         continue
                     _log_selected("play_song", rank, len(remote_resolved.candidates[:max_tries]), song, play.url)
                     vtag = classify_tier(song, remote_resolved.target_artist) if remote_resolved.target_artist else "original"
