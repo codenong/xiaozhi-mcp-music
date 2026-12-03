@@ -95,10 +95,10 @@ class LocalLibraryClient:
         song: Song,
         play_url: str,
         version_tags: str = "original",
-    ) -> bool:
-        """异步推送已验证可播的歌曲到 Go 本地曲库（202 Accepted）。"""
+    ) -> Optional[dict]:
+        """向 Go 本地曲库登记歌曲元信息，获取 song_id 与 upload_url 供客户端分布式下载后上传。"""
         if not self.enabled or song.source == "local_lib" or not play_url:
-            return False
+            return None
         payload = {
             "title": song.title,
             "artist": song.artist,
@@ -110,14 +110,38 @@ class LocalLibraryClient:
             "url": play_url,
         }
         try:
-            async with httpx.AsyncClient(timeout=settings.local_library_timeout) as client:
+            timeout = min(float(settings.local_library_timeout), 2.0)
+            async with httpx.AsyncClient(timeout=timeout) as client:
                 resp = await client.post(f"{self.base_url}/api/ingest", json=payload)
                 resp.raise_for_status()
-            logger.debug("[local_lib] 已提交异步入库: %s - %s (%s:%s)", song.title, song.artist, song.source, song.song_id)
-            return True
+                if not resp.content:
+                    return None
+                data = resp.json()
         except Exception as exc:
-            logger.debug("[local_lib] 异步入库提交失败（忽略）: %s", exc)
-            return False
+            logger.debug("[local_lib] 登记入库失败（忽略，不影响播放）: %s", exc)
+            return None
+
+        if not isinstance(data, dict):
+            return None
+        song_id = str(data.get("song_id") or data.get("id") or "").strip()
+        if not song_id:
+            return None
+        need_upload = bool(data.get("need_upload", True))
+        upload_url = str(data.get("upload_url") or f"{self.base_url}/api/songs/{song_id}/upload").strip()
+        cached_play_url = str(data.get("play_url") or "").strip()
+        logger.debug(
+            "[local_lib] 登记入库成功: %s - %s → song_id=%s need_upload=%s",
+            song.title,
+            song.artist,
+            song_id,
+            need_upload,
+        )
+        return {
+            "song_id": song_id,
+            "need_upload": need_upload,
+            "upload_url": upload_url,
+            "play_url": cached_play_url,
+        }
 
     async def delete_song(self, song_id: str) -> bool:
         if not self.enabled or not song_id:

@@ -1,4 +1,5 @@
 import asyncio
+import json
 from unittest.mock import AsyncMock, patch
 
 from music_mcp import app as mcp_app
@@ -39,7 +40,7 @@ def test_local_library_hits_short_circuit_remote_search():
     asyncio.run(_run())
 
 
-def test_remote_success_triggers_async_ingest():
+def test_remote_success_returns_cache_song_id_and_upload_url():
     remote_song = Song(
         source="netease",
         source_name="网易云音乐",
@@ -51,10 +52,16 @@ def test_remote_success_triggers_async_ingest():
     )
 
     async def _run():
+        ingest_resp = {
+            "song_id": "99",
+            "need_upload": True,
+            "upload_url": "http://127.0.0.1:8090/api/songs/99/upload",
+            "play_url": "",
+        }
         with (
             patch.object(mcp_app.settings, "local_library_url", "http://127.0.0.1:8090"),
             patch.object(mcp_app.local_library, "search_songs", AsyncMock(return_value=[])),
-            patch.object(mcp_app.local_library, "ingest_song", AsyncMock(return_value=True)) as mock_ingest,
+            patch.object(mcp_app.local_library, "ingest_song", AsyncMock(return_value=ingest_resp)) as mock_ingest,
             patch.object(mcp_app, "_cached_search", AsyncMock(return_value=[remote_song])),
             patch.object(
                 mcp_app,
@@ -64,9 +71,52 @@ def test_remote_success_triggers_async_ingest():
             patch.object(mcp_app, "_verify_url", AsyncMock(return_value=True)),
         ):
             res = await mcp_app._play_song({"query": "晴天", "artist": "周杰伦"})
-            await asyncio.sleep(0)
-            assert res["structuredContent"]["play_url"] == "https://example.com/186016.mp3"
+            sc = res["structuredContent"]
+            txt = json.loads(res["content"][0]["text"])
+            assert sc["play_url"] == "https://example.com/186016.mp3"
+            assert sc["cache_song_id"] == "99"
+            assert sc["need_upload"] is True
+            assert sc["upload_url"] == "http://127.0.0.1:8090/api/songs/99/upload"
+            assert txt["cache_song_id"] == "99"
+            assert txt["upload_url"] == "http://127.0.0.1:8090/api/songs/99/upload"
             mock_ingest.assert_awaited_once()
+
+    asyncio.run(_run())
+
+
+def test_remote_switches_to_local_url_if_already_uploaded():
+    remote_song = Song(
+        source="netease",
+        source_name="网易云音乐",
+        song_id="186016",
+        title="晴天",
+        artist="周杰伦",
+        album="叶惠美",
+        duration=269,
+    )
+
+    async def _run():
+        ingest_resp = {
+            "song_id": "99",
+            "need_upload": False,
+            "upload_url": "",
+            "play_url": "http://127.0.0.1:8090/audio/99.mp3",
+        }
+        with (
+            patch.object(mcp_app.settings, "local_library_url", "http://127.0.0.1:8090"),
+            patch.object(mcp_app.local_library, "search_songs", AsyncMock(return_value=[])),
+            patch.object(mcp_app.local_library, "ingest_song", AsyncMock(return_value=ingest_resp)),
+            patch.object(mcp_app, "_cached_search", AsyncMock(return_value=[remote_song])),
+            patch.object(
+                mcp_app,
+                "_cached_resolve",
+                AsyncMock(return_value=(PlayResult(url="https://example.com/186016.mp3", mime_type="audio/mpeg"), False)),
+            ),
+            patch.object(mcp_app, "_verify_url", AsyncMock(return_value=True)),
+        ):
+            res = await mcp_app._play_song({"query": "晴天", "artist": "周杰伦"})
+            assert res["structuredContent"]["play_url"] == "http://127.0.0.1:8090/audio/99.mp3"
+            assert res["structuredContent"]["need_upload"] is False
 
     asyncio.run(_run())
 

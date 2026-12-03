@@ -567,6 +567,22 @@ def _tier_fallback_result(
     return _tool_result([msg], structured)
 
 
+async def _prepare_client_cache(song: Song, play_url: str, version_tags: str) -> Tuple[str, Dict[str, Any]]:
+    """向 Go 曲库登记歌曲并获取 cache_song_id / upload_url；若并发已被其他端上传完成则直接切到本地直链。"""
+    if song.source == "local_lib" or not local_library.enabled:
+        return play_url, {}
+    info = await local_library.ingest_song(song, play_url, version_tags=version_tags)
+    if not info:
+        return play_url, {}
+    song_id = info.get("song_id", "")
+    if not info.get("need_upload", True) and info.get("play_url"):
+        return info["play_url"], {"cache_song_id": song_id, "need_upload": False}
+    meta: Dict[str, Any] = {"cache_song_id": song_id, "need_upload": True}
+    if info.get("upload_url"):
+        meta["upload_url"] = info["upload_url"]
+    return play_url, meta
+
+
 async def _play_song(args: dict) -> dict:
     query = str(args.get("query", "") or "").strip()
     song_id = str(args.get("song_id", "") or "").strip()
@@ -631,20 +647,19 @@ async def _play_song(args: dict) -> dict:
                     logger.info("[play_song] ✘ 跳过 #%d/%d：直链验证失败 | %s", rank, len(tries), _fmt_song(song))
                     continue
             _log_selected("play_song", rank, len(tries), song, play.url)
-            if song.source != "local_lib" and local_library.enabled:
-                vtag = classify_tier(song, target_artist) if target_artist else ("instrumental" if version else "original")
-                task = asyncio.create_task(local_library.ingest_song(song, play.url, version_tags=vtag))
-                task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+            vtag = classify_tier(song, target_artist) if target_artist else ("instrumental" if version else "original")
+            effective_url, cache_meta = await _prepare_client_cache(song, play.url, vtag)
             song_label = f"{song.title} - {song.artist}" if song.artist else song.title
             if settings.auto_play_local and player.available:
-                msg = player.play(play.url, song_label)
+                msg = player.play(effective_url, song_label)
                 structured = {
                     "playing": True,
                     "song": _song_public(song),
-                    "play_url": play.url,
+                    "play_url": effective_url,
                     "mime_type": play.mime_type,
                     "source": song.source_name,
                     "local_player": msg,
+                    **cache_meta,
                 }
                 texts = [
                     compact_json(
@@ -654,6 +669,7 @@ async def _play_song(args: dict) -> dict:
                             "artist": song.artist,
                             "source": song.source_name,
                             "message": f"正在播放：{song_label}",
+                            **cache_meta,
                         }
                     ),
                     msg,
@@ -663,9 +679,10 @@ async def _play_song(args: dict) -> dict:
                     "playing": False,
                     "resolved": True,
                     "song": _song_public(song),
-                    "play_url": play.url,
+                    "play_url": effective_url,
                     "mime_type": play.mime_type,
                     "source": song.source_name,
+                    **cache_meta,
                 }
                 texts = [
                     compact_json(
@@ -674,7 +691,8 @@ async def _play_song(args: dict) -> dict:
                             "resolved": True,
                             "title": song.title,
                             "artist": song.artist,
-                            "play_url": play.url,
+                            "play_url": effective_url,
+                            **cache_meta,
                             "next_action": "请立即调用设备端工具 self.music.play_url(url=play_url, title=title) 开始播放",
                         }
                     )
@@ -682,7 +700,7 @@ async def _play_song(args: dict) -> dict:
             return _tool_result(
                 texts,
                 structured,
-                resource_link=_resource_link(song, play.url, play.mime_type),
+                resource_link=_resource_link(song, effective_url, play.mime_type),
             )
         except Exception as exc:
             last_error = str(exc)
@@ -702,17 +720,16 @@ async def _play_song(args: dict) -> dict:
                     if not play.url or not await _verify_url(play.url):
                         continue
                     _log_selected("play_song", rank, len(remote_resolved.candidates[:max_tries]), song, play.url)
-                    if local_library.enabled:
-                        vtag = classify_tier(song, remote_resolved.target_artist) if remote_resolved.target_artist else "original"
-                        task = asyncio.create_task(local_library.ingest_song(song, play.url, version_tags=vtag))
-                        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                    vtag = classify_tier(song, remote_resolved.target_artist) if remote_resolved.target_artist else "original"
+                    effective_url, cache_meta = await _prepare_client_cache(song, play.url, vtag)
                     structured = {
                         "playing": False,
                         "resolved": True,
                         "song": _song_public(song),
-                        "play_url": play.url,
+                        "play_url": effective_url,
                         "mime_type": play.mime_type,
                         "source": song.source_name,
+                        **cache_meta,
                     }
                     texts = [
                         compact_json(
@@ -721,7 +738,8 @@ async def _play_song(args: dict) -> dict:
                                 "resolved": True,
                                 "title": song.title,
                                 "artist": song.artist,
-                                "play_url": play.url,
+                                "play_url": effective_url,
+                                **cache_meta,
                                 "next_action": "请立即调用设备端工具 self.music.play_url(url=play_url, title=title) 开始播放",
                             }
                         )
@@ -729,7 +747,7 @@ async def _play_song(args: dict) -> dict:
                     return _tool_result(
                         texts,
                         structured,
-                        resource_link=_resource_link(song, play.url, play.mime_type),
+                        resource_link=_resource_link(song, effective_url, play.mime_type),
                     )
                 except Exception as exc:
                     last_error = str(exc)
