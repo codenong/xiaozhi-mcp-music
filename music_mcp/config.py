@@ -55,6 +55,7 @@ class Settings:
     # 自定义聚合音乐 API（如自建的 lx-music-api-server），留空则禁用
     custom_api_base: Optional[str] = os.getenv("CUSTOM_API_BASE") or None
     # Go 本地持久化曲库地址（例如 http://127.0.0.1:8090），留空则禁用
+    local_library_enabled: bool = _bool("LOCAL_LIBRARY_ENABLED", True)
     local_library_url: Optional[str] = os.getenv("LOCAL_LIBRARY_URL", "").strip().rstrip("/") or None
     local_library_timeout: int = _int("LOCAL_LIBRARY_TIMEOUT", 4)
     cache_dir: Path = Path(os.getenv("CACHE_DIR", str(PROJECT_ROOT / "cache")))

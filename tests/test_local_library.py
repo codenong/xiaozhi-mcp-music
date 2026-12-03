@@ -165,3 +165,39 @@ def test_verify_url_rejects_preview_clip_by_duration_and_format():
         ):
             assert await mcp_app._verify_url("http://aqqmusic.tc.qq.com/C400abc.m4a?vkey=1", duration=240) is True
     asyncio.run(_run())
+
+
+def test_local_library_disabled_returns_remote_url_even_when_url_configured():
+    remote_song = Song(
+        source="netease",
+        source_name="网易云音乐",
+        song_id="186016",
+        title="晴天",
+        artist="周杰伦",
+        album="叶惠美",
+        duration=269,
+    )
+
+    async def _run():
+        with (
+            patch.object(mcp_app.settings, "local_library_enabled", False),
+            patch.object(mcp_app.settings, "local_library_url", "http://127.0.0.1:8090"),
+            patch.object(mcp_app.local_library, "search_songs", AsyncMock()) as mock_local_search,
+            patch.object(mcp_app.local_library, "ingest_song", AsyncMock()) as mock_ingest,
+            patch.object(mcp_app, "_cached_search", AsyncMock(return_value=[remote_song])),
+            patch.object(
+                mcp_app,
+                "_cached_resolve",
+                AsyncMock(return_value=(PlayResult(url="https://example.com/186016.mp3", mime_type="audio/mpeg"), False)),
+            ),
+            patch.object(mcp_app, "_verify_url", AsyncMock(return_value=True)),
+        ):
+            res = await mcp_app._play_song({"query": "晴天", "artist": "周杰伦"})
+            mock_local_search.assert_not_called()
+            mock_ingest.assert_not_called()
+            sc = res["structuredContent"]
+            assert sc["play_url"] == "https://example.com/186016.mp3"
+            assert "cache_song_id" not in sc
+            assert "upload_url" not in sc
+
+    asyncio.run(_run())

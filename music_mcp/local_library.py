@@ -30,7 +30,7 @@ class LocalLibraryClient:
 
     @property
     def enabled(self) -> bool:
-        return bool(self.base_url)
+        return bool(settings.local_library_enabled and self.base_url)
 
     async def search_songs(
         self,
