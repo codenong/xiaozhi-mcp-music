@@ -97,7 +97,9 @@ class LocalLibraryClient:
         version_tags: str = "original",
     ) -> Optional[dict]:
         """向 Go 本地曲库登记歌曲元信息，获取 song_id 与 upload_url 供客户端分布式下载后上传。"""
-        if not self.enabled or song.source == "local_lib" or not play_url:
+        source = (song.source or "").strip()
+        source_id = (song.song_id or "").strip()
+        if not self.enabled or source == "local_lib" or not play_url or not source or not source_id:
             return None
         payload = {
             "title": song.title,
@@ -105,8 +107,8 @@ class LocalLibraryClient:
             "album": song.album,
             "duration": int(song.duration or 0),
             "version_tags": version_tags,
-            "source": song.source,
-            "source_id": song.song_id,
+            "source": source,
+            "source_id": source_id,
             "url": play_url,
         }
         try:

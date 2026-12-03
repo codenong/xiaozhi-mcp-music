@@ -577,7 +577,11 @@ async def _prepare_client_cache(song: Song, play_url: str, version_tags: str) ->
     song_id = info.get("song_id", "")
     if not info.get("need_upload", True) and info.get("play_url"):
         return info["play_url"], {"cache_song_id": song_id, "need_upload": False}
-    meta: Dict[str, Any] = {"cache_song_id": song_id, "need_upload": True}
+    meta: Dict[str, Any] = {
+        "cache_song_id": song_id,
+        "need_upload": True,
+        "min_upload_bytes": MIN_AUDIO_BYTES,
+    }
     if info.get("upload_url"):
         meta["upload_url"] = info["upload_url"]
     return play_url, meta
