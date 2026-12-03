@@ -46,6 +46,7 @@ def _song_public(song: Song) -> dict:
 
 
 MIN_AUDIO_BYTES = 400 * 1024  # 400 KB 以下多为试听片段或「请使用客户端」提示音
+_VERIFIED_URL_BYTES: Dict[str, int] = {}
 
 
 def _fetch_total_bytes(url: str) -> Optional[int]:
@@ -86,6 +87,10 @@ async def _verify_url(url: str) -> bool:
         if total_bytes is not None and 0 < total_bytes < MIN_AUDIO_BYTES:
             logger.info("跳过疑似提示音/试听小文件 (%d bytes < %d): %s", total_bytes, MIN_AUDIO_BYTES, url)
             return False
+        if total_bytes is not None:
+            if len(_VERIFIED_URL_BYTES) > 256:
+                _VERIFIED_URL_BYTES.clear()
+            _VERIFIED_URL_BYTES[url] = total_bytes
         return True
     except Exception as exc:
         logger.debug("播放地址验证失败 %s: %s", url, exc)
@@ -127,8 +132,24 @@ def _log_filter_drops(stage: str, before: List[Song], after: List[Song], max_sho
     logger.info("\n".join(lines))
 
 
-def _log_selected(tool: str, rank: int, total: int, song: Song, url: str) -> None:
-    logger.info("[%s] ✔ 选中 #%d/%d：%s\n  url=%s", tool, rank, total, _fmt_song(song), truncate_text(url, 120))
+def _fmt_size(size_bytes: Optional[int]) -> str:
+    if size_bytes is None:
+        return "未知"
+    return f"{size_bytes / (1024 * 1024):.2f} MB ({size_bytes} bytes)"
+
+
+def _log_selected(tool: str, rank: int, total: int, song: Song, url: str, size_bytes: Optional[int] = None) -> None:
+    if size_bytes is None:
+        size_bytes = _VERIFIED_URL_BYTES.pop(url, None)
+    logger.info(
+        "[%s] ✔ 选中 #%d/%d：%s\n  size=%s\n  url=%s",
+        tool,
+        rank,
+        total,
+        _fmt_song(song),
+        _fmt_size(size_bytes),
+        url,
+    )
 
 
 def _tool_result(
