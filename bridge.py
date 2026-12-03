@@ -1,6 +1,6 @@
 """小智 MCP 桥接入口。
 
-读取 .env 中的 MCP_ENDPOINT（小智控制台生成的 WebSocket 接入点），
+读取 mcp_config.json 中的 mcpEndpoints 与各服务 env 配置，
 使用官方 mcp_pipe.py 的逻辑连接小智服务端，并自动启动本项目的音乐 MCP 服务。
 
 用法:
@@ -11,21 +11,40 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sys
 from pathlib import Path
 
-from dotenv import load_dotenv
-
 # 确保以项目根目录为工作目录，mcp_config.json / .venv 相对路径始终有效
 os.chdir(Path(__file__).resolve().parent)
 
-load_dotenv()
+
+def _read_bridge_log_level() -> str:
+    env_lvl = os.environ.get("LOG_LEVEL", "").strip()
+    if env_lvl:
+        return env_lvl.upper()
+    cfg_path = Path(os.environ.get("MCP_CONFIG") or "mcp_config.json")
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            top_lvl = str(cfg.get("logLevel", "") or "").strip()
+            if top_lvl:
+                return top_lvl.upper()
+            for srv in (cfg.get("mcpServers") or {}).values():
+                if isinstance(srv, dict) and isinstance(srv.get("env"), dict):
+                    lvl = str(srv["env"].get("LOG_LEVEL", "") or "").strip()
+                    if lvl:
+                        return lvl.upper()
+        except Exception:
+            pass
+    return "INFO"
+
 
 # 在导入 mcp_pipe 前配置根日志，使 DEBUG 日志（含 JSON-RPC 帧）可输出；
 # mcp_pipe 内部的 basicConfig 因根 logger 已有 handler 而不会覆盖。
-_log_level = os.environ.get("LOG_LEVEL", "INFO").strip().upper()
+_log_level = _read_bridge_log_level()
 logging.basicConfig(
     level=getattr(logging, _log_level, logging.INFO),
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -65,7 +84,7 @@ def main() -> int:
             "未配置 MCP 接入点。\n"
             "请在 mcp_config.json 中配置 mcpEndpoints 数组（推荐多智能体）：\n"
             '  "mcpEndpoints": ["wss://api.xiaozhi.me/mcp/?token=xxx1", "wss://api.xiaozhi.me/mcp/?token=xxx2"]\n'
-            "或在 .env 中设置：MCP_ENDPOINT=wss://api.xiaozhi.me/mcp/?token=xxx",
+            "或通过环境变量 MCP_ENDPOINT=wss://api.xiaozhi.me/mcp/?token=xxx 传入",
             file=sys.stderr,
         )
         return 1

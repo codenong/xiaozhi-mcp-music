@@ -1,20 +1,48 @@
-"""配置加载：环境变量 + .env 文件。"""
+"""配置加载：环境变量 + mcp_config.json（已废弃 .env）。"""
 
 from __future__ import annotations
 
+import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import List, Optional
 
-from dotenv import load_dotenv
-
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-# 优先加载运行目录下的 .env（pip 安装后从任意目录运行也生效），
-# 再加载项目根目录的 .env 作为兜底。
-load_dotenv(Path.cwd() / ".env", override=False)
-load_dotenv(PROJECT_ROOT / ".env")
+
+
+def _load_mcp_config_env() -> None:
+    """单独运行 python -m music_mcp 时，也从 mcp_config.json 补充未设置的环境变量。"""
+    candidates = []
+    if os.getenv("MCP_CONFIG"):
+        candidates.append(Path(os.getenv("MCP_CONFIG", "")))
+    candidates.extend([Path.cwd() / "mcp_config.json", PROJECT_ROOT / "mcp_config.json"])
+    for cfg_path in candidates:
+        if not cfg_path.is_file():
+            continue
+        try:
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        servers = data.get("mcpServers") if isinstance(data, dict) else None
+        if not isinstance(servers, dict):
+            break
+        # 优先读取 xiaozhi-music，其次遍历第一个带 env 的服务
+        ordered = []
+        if "xiaozhi-music" in servers:
+            ordered.append(servers["xiaozhi-music"])
+        ordered.extend(v for k, v in servers.items() if k != "xiaozhi-music")
+        for srv in ordered:
+            env_map = srv.get("env") if isinstance(srv, dict) else None
+            if isinstance(env_map, dict):
+                for k, v in env_map.items():
+                    if k and v is not None and k not in os.environ:
+                        os.environ[str(k)] = str(v)
+        break
+
+
+_load_mcp_config_env()
 
 
 def _bool(name: str, default: bool) -> bool:

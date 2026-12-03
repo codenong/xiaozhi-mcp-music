@@ -1,11 +1,17 @@
 {
+  "mcpEndpoints": [
+    "wss://api.xiaozhi.me/mcp/?token=请替换为你的Token"
+  ],
   "mcpServers": {
     "xiaozhi-music": {
       "type": "stdio",
       "command": ".venv\\Scripts\\python.exe",
       "args": ["-m", "music_mcp"],
       "env": {
-        "MUSIC_SOURCES": "kuwo,netease,migu,kugou",
+        "MUSIC_SOURCES": "kuwo,netease,migu,kugou,qq",
+        "LOCAL_LIBRARY_ENABLED": "true",
+        "LOCAL_LIBRARY_URL": "",
+        "LOCAL_LIBRARY_TIMEOUT": "4",
         "LOG_LEVEL": "INFO"
       }
     }
