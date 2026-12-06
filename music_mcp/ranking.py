@@ -58,6 +58,10 @@ HARD_REJECT_TAGS: tuple[str, ...] = (
     "立体声",
     "升调",
     "降调",
+    "slowed",
+    "reverb",
+    "sped up",
+    "8d",
 )
 
 # 电台/栏目/晚会类专辑特征：命中时降入 fallback_pool，避免压过正式录音室/官方Live
@@ -209,7 +213,7 @@ def is_genre_label(artist: str) -> bool:
 
 def _artist_parts(artist: str) -> list[str]:
     cleaned = re.sub(r"[\(\[（【].*?[\)\]）】]", "", _strip_html(artist))
-    return [p.strip().lower() for p in re.split(r"[/、,&]+", cleaned) if p.strip()]
+    return [p.strip().lower() for p in re.split(r"[/、,&;；]+", cleaned) if p.strip()]
 
 
 def _artist_part_equals(part: str, target: str) -> bool:

@@ -1,5 +1,5 @@
 from music_mcp.models import Song
-from music_mcp.ranking import filter_and_rank_songs
+from music_mcp.ranking import filter_and_rank_songs, song_is_exact_artist
 
 
 def _make_song(
@@ -138,3 +138,20 @@ def test_very_short_clips_are_dropped():
 def test_unknown_duration_is_not_treated_as_clip():
     songs = [_make_song("青花瓷", artist="周杰伦", duration=0, source="migu", song_id="migu")]
     assert [s.song_id for s in filter_and_rank_songs(songs, "青花瓷")] == ["migu"]
+
+
+def test_rejects_slowed_reverb_and_8d_versions():
+    songs = [
+        _make_song("Lost Diamond (slowed + reverb)", artist="BNB", album="-", duration=212, song_id="slowed"),
+        _make_song("Lost Diamond (Super Slowed + Reverb 8D)", artist="shubham", album="-", duration=158, song_id="8d"),
+        _make_song("Lost Diamond", artist="BNB", album="Lost Diamond", duration=170, song_id="orig"),
+    ]
+    ranked = filter_and_rank_songs(songs, "Lost Diamond", target_artist="BNB")
+    assert [s.song_id for s in ranked] == ["orig"]
+
+
+def test_semicolon_multi_artist_not_treated_as_exact_artist():
+    collab = _make_song("We Don't Talk Anymore", artist="Dreams;Selena Gomez;Charlie Puth", song_id="c")
+    solo = _make_song("We Don't Talk Anymore", artist="Charlie Puth", song_id="s")
+    assert song_is_exact_artist(collab, "Charlie Puth") is False
+    assert song_is_exact_artist(solo, "Charlie Puth") is True
