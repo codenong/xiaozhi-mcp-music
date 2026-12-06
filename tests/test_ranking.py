@@ -155,3 +155,19 @@ def test_semicolon_multi_artist_not_treated_as_exact_artist():
     solo = _make_song("We Don't Talk Anymore", artist="Charlie Puth", song_id="s")
     assert song_is_exact_artist(collab, "Charlie Puth") is False
     assert song_is_exact_artist(solo, "Charlie Puth") is True
+
+
+def test_authoritative_broadcaster_and_cctv_are_not_rejected_and_rank_high():
+    songs = [
+        _make_song("海阔天空", artist="艾玛电台主播", album="情感电台", duration=200, song_id="podcast"),
+        _make_song("海阔天空", artist="路人甲", album="-", duration=260, song_id="amateur"),
+        _make_song("海阔天空", artist="CCTV音乐频道", album="CCTV音乐频道", duration=320, song_id="cctv"),
+        _make_song("采蘑菇的小姑娘", artist="中央人民广播电台少年广播合唱团", album="经典儿歌", duration=140, song_id="choir"),
+    ]
+    ranked = filter_and_rank_songs(songs, "海阔天空")
+    ids = [s.song_id for s in ranked]
+    assert "podcast" not in ids
+    assert ids[0] == "cctv"
+
+    ranked_kids = filter_and_rank_songs(songs, "采蘑菇的小姑娘")
+    assert any(s.song_id == "choir" for s in ranked_kids)

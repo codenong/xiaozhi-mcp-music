@@ -68,7 +68,6 @@ def test_play_song_schema_explains_artist_rule():
     assert "类别词" in desc and "留空" in desc
 
 
-@pytest.mark.xfail(strict=True, reason="已知缺陷：硬过滤词「电台」会匹配歌手名，误杀「中央人民广播电台少年广播合唱团」；修复后去掉此标记")
 def test_choir_with_dianti_in_artist_name_is_not_dropped(env):
     res = asyncio.run(app._resolve_candidates("采蘑菇的小姑娘", "", None, artist="儿歌"))
     assert "choir" in [s.song_id for s in res.candidates]

@@ -75,6 +75,11 @@ PROGRAM_ALBUM_TAGS: tuple[str, ...] = (
     "有声",
 )
 _RADIO_DATE_RE = re.compile(r"(?:19|20)\d{6}")
+# 权威广播电台 / 央视音乐频道 / 专业广播合唱与交响乐团：通常使用正版录音室母带，不应被“电台/节目”误杀
+_AUTHORITATIVE_MEDIA_RE = re.compile(
+    r"中央.{0,6}(?:人民)?广播电台|中央广播电视总台|cctv|央视|音乐频道|中国之声|文艺之声|少年广播合唱团|广播合唱团|爱乐乐团|交响乐团",
+    re.IGNORECASE,
+)
 
 SOFT_PENALTY_TAGS: tuple[str, ...] = (
     "live",
@@ -312,7 +317,9 @@ def filter_and_rank_songs(
         if not any(tag in meta_text and tag not in requested_hard for tag in MINIMAL_REJECT_TAGS):
             minimal_pool.append((SOURCE_WEIGHTS.get(song.source, 0.0), song))
 
-        if any(tag in meta_text and tag not in requested_hard for tag in HARD_REJECT_TAGS):
+        is_auth_media = bool(_AUTHORITATIVE_MEDIA_RE.search(meta_text))
+        eff_requested_hard = requested_hard | {"电台"} if is_auth_media else requested_hard
+        if any(tag in meta_text and tag not in eff_requested_hard for tag in HARD_REJECT_TAGS):
             continue
 
         # 过滤歌名完全不相关的干扰项（例如搜 "王菲 如愿" 时混入的 "人间 - 王菲"）
@@ -368,6 +375,10 @@ def filter_and_rank_songs(
         if (song.album or "").strip():
             score += 5.0
 
+        # 权威电台 / CCTV 音乐频道 / 专业乐团通常采用正版录音室音源，给予质量加分
+        if is_auth_media:
+            score += 25.0
+
         # 时长合理性校验：优先 3~6 分钟完整曲目；合集模式不惩罚 >600s 的长串烧/合集
         if song.duration is not None and song.duration > 0:
             if collection_mode and song.duration > 420:
@@ -391,7 +402,7 @@ def filter_and_rank_songs(
             else:
                 score += 40.0
 
-        is_program_album = bool(
+        is_program_album = (not is_auth_media) and bool(
             _RADIO_DATE_RE.search(album_l)
             or any(tag in album_l and tag not in q_lower for tag in PROGRAM_ALBUM_TAGS)
         )
