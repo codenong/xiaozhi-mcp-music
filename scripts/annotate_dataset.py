@@ -17,6 +17,53 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+_CAT_ALIASES: Dict[str, str] = {
+    "pop": "pop_classic",
+    "yue": "cantonese",
+    "canton": "cantonese",
+    "old": "oldies_cn",
+    "rock": "rock_folk",
+    "kids": "kids_cn",
+    "story": "story_audiobook",
+    "ost": "ost_cn",
+    "gf": "guofeng",
+    "jp": "jp_anime",
+    "en": "en_pop",
+    "inst": "instrumental",
+    "folk": "folk_traditional",
+    "red": "red_songs",
+    "tw": "taiwanese",
+}
+
+
+def parse_annotation_input(raw: str, num_opts: int) -> Optional[Dict[str, Any]]:
+    """解析输入：如 '2 4 @pop' / '1' / '0' / 'w'。格式非法返回 None。"""
+    tokens = [t for t in raw.strip().replace(",", " ").split() if t]
+    if not tokens:
+        return None
+    corrected_cat: Optional[str] = None
+    nums: List[int] = []
+    for tok in tokens:
+        tl = tok.lower()
+        if tl.startswith("@") and len(tl) > 1:
+            alias = tl[1:]
+            corrected_cat = _CAT_ALIASES.get(alias, alias)
+        elif tl in ("w", "wrong"):
+            corrected_cat = "wrong_category"
+        elif tl.isdigit():
+            nums.append(int(tl))
+        else:
+            return None
+    if not nums and not corrected_cat:
+        return None
+    if nums == [0]:
+        return {"indices": [], "corrected_category": corrected_cat, "has_choice": True}
+    if nums and all(1 <= n <= num_opts for n in nums):
+        return {"indices": nums, "corrected_category": corrected_cat, "has_choice": True}
+    if not nums and corrected_cat:
+        return {"indices": [], "corrected_category": corrected_cat, "has_choice": False}
+    return None
+
 from music_mcp.ranking import filter_and_rank_songs
 
 try:
@@ -50,7 +97,10 @@ def _load_done_keys(out_path: Path) -> Set[Tuple[str, str]]:
             continue
         try:
             rec = json.loads(line)
-            done.add((str(rec.get("category", "")), str(rec.get("query", ""))))
+            q = str(rec.get("query", ""))
+            done.add((str(rec.get("category", "")), q))
+            if rec.get("orig_category"):
+                done.add((str(rec.get("orig_category", "")), q))
         except ValueError:
             continue
     return done
@@ -198,7 +248,7 @@ def run_interactive(tasks: List[Dict[str, Any]], out_path: Path) -> int:
         return 0
 
     print(f"共抽取 {len(tasks)} 条待标注样本，结果将实时保存到 {out_path}")
-    print("操作说明：输入编号（如 1，多选用空格分隔如 1 3）| 0=都不行 | 回车/s=跳过 | q=保存退出\n")
+    print("操作说明：输入编号（如 1，多选用空格分隔如 2 4）| 加 @类别 可顺手纠偏（如 2 4 @pop）| 0=都不行 | w=分类错误 | 回车/s=跳过 | q=保存退出\n")
 
     annotated = 0
     for idx, task in enumerate(tasks, 1):
@@ -220,6 +270,7 @@ def run_interactive(tasks: List[Dict[str, Any]], out_path: Path) -> int:
                 f"{c.get('source', '')}{tag_str}"
             )
 
+        corrected_cat: Optional[str] = None
         while True:
             try:
                 raw = input("选择> ").strip().lower()
@@ -232,20 +283,22 @@ def run_interactive(tasks: List[Dict[str, Any]], out_path: Path) -> int:
             if raw in ("", "s"):
                 print("  -> 已跳过\n")
                 break
-            if raw in ("0", "n"):
-                positives: List[int] = []
+            if raw == "n":
+                raw = "0"
+            parsed = parse_annotation_input(raw, len(opts))
+            if parsed is not None:
+                positives = [opts[n - 1]["i"] for n in parsed["indices"]]
+                corrected_cat = parsed["corrected_category"]
                 break
-            parts = [p for p in raw.replace(",", " ").split() if p]
-            if parts and all(p.isdigit() and 1 <= int(p) <= len(opts) for p in parts):
-                positives = [opts[int(p) - 1]["i"] for p in parts]
-                break
-            print(f"  输入无效，请输入 1~{len(opts)}、0、s 或 q")
+            print(f"  输入无效，请输入 1~{len(opts)}（可附 @类别 如 2 4 @pop）、0、w、s 或 q")
 
         if raw in ("", "s"):
             continue
 
         record = {
-            "category": task["category"],
+            "category": corrected_cat if corrected_cat and corrected_cat != "wrong_category" else task["category"],
+            "orig_category": task["category"],
+            "corrected_category": corrected_cat,
             "query": task["query"],
             "target_artist": task["target_artist"],
             "bucket": task["bucket"],
